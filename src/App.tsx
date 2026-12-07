@@ -11,14 +11,16 @@ import {
   Minimize2,
   Mic,
   Presentation,
+  Volume2,
 } from 'lucide-react';
 import { CLASS_SLIDES } from './data/classSlides';
 import { FULL_SLIDES } from './data/fullSlides';
 import { EditionId, PresentationSlide } from './types/presentation';
 import { ScaledSlidePreview, SlideCanvas } from './components/SlideCanvas';
+import { AudioVideoStudio } from './components/AudioVideoStudio';
 import { exportPresentationToPptx, exportSpeakerNotesTxt } from './utils/exportPptx';
 
-type ViewMode = 'studio' | 'grid';
+type ViewMode = 'studio' | 'grid' | 'av';
 
 export default function App() {
   const [edition, setEdition] = useState<EditionId>('class');
@@ -29,6 +31,10 @@ export default function App() {
   const [isExportingPptx, setIsExportingPptx] = useState<boolean>(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [copiedNotes, setCopiedNotes] = useState<boolean>(false);
+  const [quickAudioLoading, setQuickAudioLoading] = useState<boolean>(false);
+  const [quickAudioPlaying, setQuickAudioPlaying] = useState<boolean>(false);
+  const quickAudioRef = useRef<HTMLAudioElement | null>(null);
+  const quickAudioCacheRef = useRef<Map<string, string>>(new Map());
 
   // Touch swipe tracking for mobile slide navigation
   const touchStartX = useRef<number | null>(null);
@@ -163,6 +169,57 @@ export default function App() {
     }
   };
 
+  const stopQuickAudio = useCallback(() => {
+    if (quickAudioRef.current) {
+      quickAudioRef.current.pause();
+      quickAudioRef.current.currentTime = 0;
+      quickAudioRef.current = null;
+    }
+    setQuickAudioPlaying(false);
+    setQuickAudioLoading(false);
+  }, []);
+
+  useEffect(() => {
+    stopQuickAudio();
+  }, [currentIndex, edition, stopQuickAudio]);
+
+  const handleToggleQuickAudio = async () => {
+    if (quickAudioPlaying) {
+      stopQuickAudio();
+      return;
+    }
+    setExportError(null);
+    setQuickAudioLoading(true);
+    try {
+      const key = `${currentSlide.id}:Kore`;
+      let audioUrl = quickAudioCacheRef.current.get(key);
+      if (!audioUrl) {
+        const res = await fetch('/api/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: currentSlide.speakerNotes, voiceName: 'Kore' }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error || 'خطا در تولید صوت اسلاید');
+        const byteChars = atob(data.audioBase64);
+        const bytes = new Uint8Array(byteChars.length);
+        for (let i = 0; i < byteChars.length; i++) bytes[i] = byteChars.charCodeAt(i);
+        audioUrl = URL.createObjectURL(new Blob([bytes], { type: data.mimeType || 'audio/wav' }));
+        quickAudioCacheRef.current.set(key, audioUrl);
+      }
+      const audio = new Audio(audioUrl);
+      quickAudioRef.current = audio;
+      audio.onended = () => setQuickAudioPlaying(false);
+      setQuickAudioLoading(false);
+      setQuickAudioPlaying(true);
+      await audio.play();
+    } catch (err) {
+      setQuickAudioLoading(false);
+      setQuickAudioPlaying(false);
+      setExportError(err instanceof Error ? err.message : 'خطا در پخش صوت اسلاید');
+    }
+  };
+
   // Fullscreen Classroom Presentation View (Optimized for Mobile Portrait/Landscape, Tablet & Desktop)
   if (isFullscreen) {
     return (
@@ -204,7 +261,7 @@ export default function App() {
               className="min-h-[44px] px-3 sm:px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
               <ChevronRight className="w-4 h-4" />
-              <span className="hidden xs:inline">قبلی</span>
+              <span className="hidden sm:inline">قبلی</span>
             </button>
             <button
               type="button"
@@ -212,7 +269,7 @@ export default function App() {
               disabled={currentIndex === slides.length - 1}
               className="min-h-[44px] px-3 sm:px-3.5 rounded-lg bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white text-xs font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
-              <span className="hidden xs:inline">بعدی</span>
+              <span className="hidden sm:inline">بعدی</span>
               <ChevronLeft className="w-4 h-4" />
             </button>
           </div>
@@ -223,6 +280,22 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => void handleToggleQuickAudio()}
+              disabled={quickAudioLoading}
+              className={`min-h-[44px] px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                quickAudioPlaying
+                  ? 'bg-teal-700 text-white'
+                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+              }`}
+              aria-label="پخش صوتی اسلاید"
+            >
+              <Volume2 className="w-4 h-4" />
+              <span className="hidden sm:inline">
+                {quickAudioLoading ? 'صبر کنید...' : quickAudioPlaying ? 'توقف صوت' : 'پخش صوتی'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => setShowFullscreenNotes((v) => !v)}
@@ -357,11 +430,11 @@ export default function App() {
 
           {/* View Mode & Presentation Tools */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg flex-1 sm:flex-initial">
+            <div className="grid grid-cols-3 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg flex-1 sm:flex-initial">
               <button
                 type="button"
                 onClick={() => setViewMode('studio')}
-                className={`px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   viewMode === 'studio'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -373,7 +446,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setViewMode('grid')}
-                className={`px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   viewMode === 'grid'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -381,6 +454,18 @@ export default function App() {
               >
                 <Grid className="w-3.5 h-3.5" />
                 <span>نمای شبکه‌ای</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('av')}
+                className={`px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'av'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Volume2 className="w-3.5 h-3.5 text-teal-700" />
+                <span>صوتی و ویدئویی</span>
               </button>
             </div>
 
@@ -415,7 +500,14 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-5">
-        {viewMode === 'grid' ? (
+        {viewMode === 'av' ? (
+          <AudioVideoStudio
+            slides={slides}
+            currentIndex={currentIndex}
+            onSelectIndex={setCurrentIndex}
+            editionLabel={editionLabel}
+          />
+        ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
             {slides.map((s, idx) => {
               const isActive = idx === currentIndex;
@@ -598,10 +690,29 @@ export default function App() {
                     </h3>
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                     <span className="text-xs text-slate-500 tabular-nums">
                       زمان: {currentSlide.durationSec} ثانیه
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleQuickAudio()}
+                      disabled={quickAudioLoading}
+                      className={`px-3 min-h-[38px] rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
+                        quickAudioPlaying
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-teal-50 text-teal-900 hover:bg-teal-100 border border-teal-200'
+                      }`}
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>
+                        {quickAudioLoading
+                          ? 'در حال تولید...'
+                          : quickAudioPlaying
+                          ? 'توقف صوت'
+                          : 'پخش صوتی'}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={handleCopyNotes}
