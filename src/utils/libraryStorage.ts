@@ -12,9 +12,12 @@ export interface LibraryFileRecord {
   builtInUrl?: string;
   isBuiltIn?: boolean;
   sessionEdition?: 'class' | 'full';
-  source?: 'local' | 'builtin' | 'drive';
+  source?: 'local' | 'builtin' | 'drive' | 'blob';
   driveFileId?: string;
   driveWebViewLink?: string;
+  blobUrl?: string;
+  blobDownloadUrl?: string;
+  blobPathname?: string;
 }
 
 const DB_NAME = 'stem_cells_file_library_v1';

@@ -66,6 +66,8 @@ export function initDriveAuth(
   });
 }
 
+export const FIREBASE_AUTHORIZED_DOMAINS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
+
 export async function signInWithGoogleDrive(): Promise<{
   user: User;
   accessToken: string;
@@ -80,6 +82,24 @@ export async function signInWithGoogleDrive(): Promise<{
     cachedAccessToken = credential.accessToken;
     cachedFolderId = null;
     return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      throw new Error(
+        `دامنه فعلی (${host || 'نامشخص'}) در فهرست دامنه‌های مجاز Firebase Authentication ثبت نشده است (auth/unauthorized-domain). لطفاً در Firebase Console بخش Authentication > Settings > Authorized domains این دامنه را اضافه کنید.`
+      );
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('پنجره ورود با گوگل بسته شد. لطفاً دوباره تلاش کنید.');
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('مرورگر پنجره بازشو (Popup) ورود گوگل را مسدود کرد. لطفاً اجازه باز شدن پنجره را بدهید.');
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }

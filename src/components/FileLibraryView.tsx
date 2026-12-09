@@ -9,6 +9,7 @@ import {
   Cloud,
   CloudUpload,
   Code2,
+  Database,
   Download,
   Eye,
   FileAudio,
@@ -37,6 +38,7 @@ import {
   downloadDriveFileBlob,
   DRIVE_FOLDER_NAME,
   DriveFileMeta,
+  FIREBASE_AUTHORIZED_DOMAINS_URL,
   getDriveAccessToken,
   getDriveCurrentUser,
   initDriveAuth,
@@ -55,6 +57,12 @@ import {
   LibraryFileRecord,
   saveLibraryFile,
 } from '../utils/libraryStorage';
+import {
+  BlobLibraryItem,
+  deleteFromVercelBlob,
+  fetchBlobLibrary,
+  uploadFileToVercelBlob,
+} from '../utils/vercelBlobLibrary';
 
 interface ParsedPptxSlide {
   number: number;
@@ -100,6 +108,25 @@ function driveMetaToRecord(meta: DriveFileMeta): LibraryFileRecord {
     source: 'drive',
     driveFileId: meta.id,
     driveWebViewLink: meta.webViewLink,
+    isBuiltIn: false,
+  };
+}
+
+function blobMetaToRecord(meta: BlobLibraryItem): LibraryFileRecord {
+  const { extension, category } = classifyFile(meta.name, meta.contentType);
+  const parsedTime = meta.uploadedAt ? Date.parse(meta.uploadedAt) : NaN;
+  return {
+    id: meta.id || `blob-${meta.pathname}`,
+    name: meta.name,
+    mimeType: meta.contentType,
+    extension,
+    size: meta.size,
+    category,
+    createdAt: Number.isFinite(parsedTime) ? parsedTime : Date.now(),
+    source: 'blob',
+    blobUrl: meta.url,
+    blobDownloadUrl: meta.downloadUrl || meta.url,
+    blobPathname: meta.pathname,
     isBuiltIn: false,
   };
 }
@@ -233,6 +260,20 @@ async function parsePptxSlides(
 }
 
 export const FileLibraryView: React.FC = () => {
+  const [blobFiles, setBlobFiles] = useState<LibraryFileRecord[]>([]);
+  const [blobConfigured, setBlobConfigured] = useState<boolean | null>(null);
+  const [isSyncingBlob, setIsSyncingBlob] = useState<boolean>(false);
+  const [blobError, setBlobError] = useState<string | null>(null);
+  const [blobUploadProgress, setBlobUploadProgress] = useState<{
+    fileName: string;
+    percentage: number;
+  } | null>(null);
+  const [uploadingBlobIds, setUploadingBlobIds] = useState<Record<string, boolean>>({});
+  const [pendingDeleteBlobFile, setPendingDeleteBlobFile] = useState<LibraryFileRecord | null>(
+    null
+  );
+  const [isDeletingBlobFile, setIsDeletingBlobFile] = useState<boolean>(false);
+
   const [localFiles, setLocalFiles] = useState<LibraryFileRecord[]>([]);
   const [driveFiles, setDriveFiles] = useState<LibraryFileRecord[]>([]);
   const [isLoadingFiles, setIsLoadingFiles] = useState<boolean>(true);
@@ -266,21 +307,66 @@ export const FileLibraryView: React.FC = () => {
   const [isDeletingDriveFile, setIsDeletingDriveFile] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const blobFileInputRef = useRef<HTMLInputElement>(null);
   const mobileStripRef = useRef<HTMLDivElement>(null);
 
   const files = useMemo(() => {
-    return [...driveFiles, ...localFiles];
-  }, [driveFiles, localFiles]);
+    return [...blobFiles, ...driveFiles, ...localFiles];
+  }, [blobFiles, driveFiles, localFiles]);
 
-  // Load local IndexedDB + built-in files
+  const syncBlobFiles = useCallback(async () => {
+    setIsSyncingBlob(true);
+    setBlobError(null);
+    try {
+      const res = await fetchBlobLibrary();
+      setBlobConfigured(res.configured);
+      const mapped = res.items.map(blobMetaToRecord);
+      setBlobFiles(mapped);
+      if (mapped.length > 0) {
+        setSelectedId((prev) => prev || mapped[0].id);
+      }
+    } catch (err) {
+      setBlobError(
+        err instanceof Error ? err.message : 'خواندن فهرست library.json از Vercel Blob ناموفق بود.'
+      );
+    } finally {
+      setIsSyncingBlob(false);
+    }
+  }, []);
+
+  // Load Vercel Blob library.json + local IndexedDB + built-in files
   useEffect(() => {
     let mounted = true;
-    getAllLibraryFiles()
-      .then((loaded) => {
-        if (!mounted) return;
+    Promise.all([
+      fetchBlobLibrary()
+        .then((res) => {
+          if (!mounted) return [] as LibraryFileRecord[];
+          setBlobConfigured(res.configured);
+          const mapped = res.items.map(blobMetaToRecord);
+          setBlobFiles(mapped);
+          return mapped;
+        })
+        .catch((err) => {
+          if (mounted) {
+            setBlobError(
+              err instanceof Error
+                ? err.message
+                : 'خواندن فهرست library.json از Vercel Blob ناموفق بود.'
+            );
+          }
+          return [] as LibraryFileRecord[];
+        }),
+      getAllLibraryFiles().then((loaded) => {
+        if (!mounted) return [] as LibraryFileRecord[];
         setLocalFiles(loaded);
-        if (loaded.length > 0) {
-          setSelectedId((prev) => prev || loaded[0].id);
+        return loaded;
+      }),
+    ])
+      .then(([loadedBlob, loadedLocal]) => {
+        if (!mounted) return;
+        const first = loadedBlob[0] || loadedLocal[0];
+        if (first) {
+          setSelectedId((prev) => prev || first.id);
         }
       })
       .finally(() => {
@@ -402,6 +488,15 @@ export const FileLibraryView: React.FC = () => {
         const blob = await res.blob();
         return { blob, ext: file.extension, category: file.category };
       }
+      if (file.blobUrl) {
+        const res = await fetch(file.blobUrl);
+        if (!res.ok) throw new Error('دریافت فایل از Vercel Blob با خطا مواجه شد.');
+        const blob = await res.blob();
+        setBlobFiles((prev) =>
+          prev.map((item) => (item.id === file.id ? { ...item, blob } : item))
+        );
+        return { blob, ext: file.extension, category: file.category };
+      }
       if (file.driveFileId) {
         const token = getDriveAccessToken();
         if (!token) {
@@ -461,9 +556,10 @@ export const FileLibraryView: React.FC = () => {
           return;
         }
 
-        // Fast path for direct built-in/local URL media
+        // Fast path for direct built-in or public Vercel Blob URL media
+        const directMediaUrl = activeFile.builtInUrl || activeFile.blobUrl;
         if (
-          activeFile.builtInUrl &&
+          directMediaUrl &&
           (activeFile.category === 'video' ||
             activeFile.category === 'audio' ||
             activeFile.category === 'image' ||
@@ -472,7 +568,7 @@ export const FileLibraryView: React.FC = () => {
           if (!cancelled) {
             setActiveEffectiveCategory(activeFile.category);
             setActiveEffectiveExt(activeFile.extension);
-            setActiveObjectUrl(activeFile.builtInUrl);
+            setActiveObjectUrl(directMediaUrl);
             setIsExecuting(false);
           }
           return;
@@ -598,16 +694,51 @@ export const FileLibraryView: React.FC = () => {
     };
   }, [activeFile, resolveFileBlob]);
 
-  const handleUploadFiles = async (fileList: FileList | null) => {
+  const handleUploadFiles = async (fileList: FileList | null, forceBlobUpload = false) => {
     if (!fileList || fileList.length === 0) return;
     const incoming = Array.from(fileList);
     const token = getDriveAccessToken();
     const savedLocal: LibraryFileRecord[] = [];
     const savedDrive: LibraryFileRecord[] = [];
+    let latestBlobItems: BlobLibraryItem[] | null = null;
+    let uploadedBlobCount = 0;
+    let firstBlobId: string | null = null;
+
+    setBlobError(null);
 
     for (const file of incoming) {
-      const localRec = await saveLibraryFile(file);
-      savedLocal.push(localRec);
+      let uploadedToBlob = false;
+
+      if (blobConfigured || forceBlobUpload) {
+        try {
+          setBlobUploadProgress({ fileName: file.name, percentage: 0 });
+          const { item, items } = await uploadFileToVercelBlob(
+            file,
+            file.name,
+            file.type,
+            (percentage) => {
+              setBlobUploadProgress({ fileName: file.name, percentage });
+            }
+          );
+          latestBlobItems = items;
+          uploadedBlobCount += 1;
+          uploadedToBlob = true;
+          setBlobConfigured(true);
+          if (!firstBlobId) firstBlobId = item.id;
+        } catch (err) {
+          setBlobError(
+            err instanceof Error ? err.message : `آپلود «${file.name}» به Vercel Blob ناموفق بود.`
+          );
+        } finally {
+          setBlobUploadProgress(null);
+        }
+      }
+
+      // Always keep local IndexedDB copy if Blob isn't configured or failed (or if user explicitly uses local storage)
+      if (!uploadedToBlob) {
+        const localRec = await saveLibraryFile(file);
+        savedLocal.push(localRec);
+      }
 
       if (token) {
         try {
@@ -628,9 +759,29 @@ export const FileLibraryView: React.FC = () => {
       }
     }
 
-    setLocalFiles((prev) => [...savedLocal, ...prev]);
+    if (latestBlobItems) {
+      setBlobFiles(latestBlobItems.map(blobMetaToRecord));
+    }
+    if (savedLocal.length > 0) {
+      setLocalFiles((prev) => [...savedLocal, ...prev]);
+    }
     if (savedDrive.length > 0) {
       setDriveFiles((prev) => [...savedDrive, ...prev]);
+    }
+
+    if (uploadedBlobCount > 0 && savedDrive.length > 0) {
+      if (firstBlobId) setSelectedId(firstBlobId);
+      setUploadNotice(
+        `${uploadedBlobCount} فایل مستقیم به Vercel Blob (library.json) و پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو ارسال شد.`
+      );
+    } else if (uploadedBlobCount > 0) {
+      if (firstBlobId) setSelectedId(firstBlobId);
+      setUploadNotice(
+        uploadedBlobCount === 1
+          ? `فایل «${incoming[0].name}» با موفقیت به Vercel Blob آپلود و در library.json ثبت شد.`
+          : `${uploadedBlobCount} فایل با موفقیت به Vercel Blob آپلود و در library.json ثبت شد.`
+      );
+    } else if (savedDrive.length > 0) {
       setSelectedId(savedDrive[0].id);
       setUploadNotice(
         savedDrive.length === 1
@@ -646,6 +797,40 @@ export const FileLibraryView: React.FC = () => {
       );
     }
     setTimeout(() => setUploadNotice(null), 4500);
+  };
+
+  const handleUploadRecordToBlob = async (file: LibraryFileRecord, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setUploadingBlobIds((prev) => ({ ...prev, [file.id]: true }));
+    setBlobError(null);
+    try {
+      const { blob } = await resolveFileBlob(file);
+      setBlobUploadProgress({ fileName: file.name, percentage: 0 });
+      const { item, items } = await uploadFileToVercelBlob(
+        blob,
+        file.name,
+        file.mimeType,
+        (percentage) => {
+          setBlobUploadProgress({ fileName: file.name, percentage });
+        }
+      );
+      setBlobConfigured(true);
+      setBlobFiles(items.map(blobMetaToRecord));
+      setSelectedId(item.id);
+      setUploadNotice(`فایل «${file.name}» در Vercel Blob و library.json ذخیره شد.`);
+      setTimeout(() => setUploadNotice(null), 4500);
+    } catch (err) {
+      setBlobError(
+        err instanceof Error ? err.message : `خطا در آپلود «${file.name}» به Vercel Blob.`
+      );
+    } finally {
+      setBlobUploadProgress(null);
+      setUploadingBlobIds((prev) => {
+        const next = { ...prev };
+        delete next[file.id];
+        return next;
+      });
+    }
   };
 
   const handleUploadRecordToDrive = async (file: LibraryFileRecord, e?: React.MouseEvent) => {
@@ -688,6 +873,10 @@ export const FileLibraryView: React.FC = () => {
 
   const handleDeleteClick = async (file: LibraryFileRecord, e: React.MouseEvent) => {
     e.stopPropagation();
+    if (file.source === 'blob' && file.blobUrl) {
+      setPendingDeleteBlobFile(file);
+      return;
+    }
     if (file.driveFileId) {
       // Mandatory explicit confirmation modal before deleting user data from Google Drive
       setPendingDeleteDriveFile(file);
@@ -698,6 +887,28 @@ export const FileLibraryView: React.FC = () => {
     setLocalFiles((prev) => prev.filter((item) => item.id !== file.id));
     if (activeFileId === file.id) setActiveFileId(null);
     if (selectedId === file.id) setSelectedId(null);
+  };
+
+  const confirmDeleteBlobFile = async () => {
+    if (!pendingDeleteBlobFile?.blobUrl) return;
+    setIsDeletingBlobFile(true);
+    setBlobError(null);
+    try {
+      const removedId = pendingDeleteBlobFile.id;
+      const updatedItems = await deleteFromVercelBlob(pendingDeleteBlobFile.blobUrl);
+      setBlobFiles(updatedItems.map(blobMetaToRecord));
+      if (activeFileId === removedId) setActiveFileId(null);
+      if (selectedId === removedId) setSelectedId(null);
+      setPendingDeleteBlobFile(null);
+      setUploadNotice('فایل از Vercel Blob حذف و library.json به‌روزرسانی شد.');
+      setTimeout(() => setUploadNotice(null), 3500);
+    } catch (err) {
+      setBlobError(
+        err instanceof Error ? err.message : 'حذف فایل از Vercel Blob با خطا مواجه شد.'
+      );
+    } finally {
+      setIsDeletingBlobFile(false);
+    }
   };
 
   const confirmDeleteDriveFile = async () => {
@@ -738,6 +949,18 @@ export const FileLibraryView: React.FC = () => {
       return;
     }
 
+    if (file.blobDownloadUrl || file.blobUrl) {
+      const a = document.createElement('a');
+      a.href = file.blobDownloadUrl || file.blobUrl || '';
+      a.download = file.name;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return;
+    }
+
     if (file.builtInUrl) {
       const a = document.createElement('a');
       a.href = file.builtInUrl;
@@ -773,6 +996,10 @@ export const FileLibraryView: React.FC = () => {
     fileInputRef.current?.click();
   };
 
+  const triggerBlobUpload = () => {
+    blobFileInputRef.current?.click();
+  };
+
   const displayCategory = activeEffectiveCategory || activeFile?.category;
   const displayExt = activeEffectiveExt || activeFile?.extension || '';
 
@@ -790,7 +1017,7 @@ export const FileLibraryView: React.FC = () => {
       }}
       onDrop={handleDrop}
     >
-      {/* Hidden Multi-Format File Picker */}
+      {/* Hidden Multi-Format File Picker (General) */}
       <input
         ref={fileInputRef}
         type="file"
@@ -798,10 +1025,87 @@ export const FileLibraryView: React.FC = () => {
         accept="audio/*,video/*,.pdf,.html,.htm,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.xml,.log,image/*"
         className="hidden"
         onChange={(e) => {
-          void handleUploadFiles(e.target.files);
+          void handleUploadFiles(e.target.files, false);
           e.target.value = '';
         }}
       />
+
+      {/* Hidden Direct Vercel Blob Upload Picker */}
+      <input
+        ref={blobFileInputRef}
+        type="file"
+        multiple
+        accept="audio/*,video/*,.pdf,.html,.htm,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp,.xml,.log,image/*"
+        className="hidden"
+        onChange={(e) => {
+          void handleUploadFiles(e.target.files, true);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Vercel Blob Shared Cloud Library Bar (library.json) */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-slate-900 text-teal-400 flex items-center justify-center shrink-0">
+            <Database className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs sm:text-sm font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+              <span>فضای ابری Vercel Blob</span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="font-scientific text-teal-800">library.json</span>
+            </div>
+            <div className="text-[11px] text-slate-500 truncate mt-0.5">
+              {blobUploadProgress
+                ? `در حال آپلود مستقیم «${blobUploadProgress.fileName}» (${blobUploadProgress.percentage}%)...`
+                : blobConfigured === true
+                ? `متصل · ${blobFiles.length} فایل در فهرست مشترک همه‌ی دستگاه‌ها`
+                : blobConfigured === false
+                ? 'فضای ابری Vercel Blob در این پیش‌نمایش محلی تنظیم نشده است (روی هاست ورسل فعال است)'
+                : 'در حال بررسی وضعیت فضای ابری Vercel Blob...'}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={triggerBlobUpload}
+            disabled={Boolean(blobUploadProgress)}
+            className="min-h-[38px] px-3.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>
+              {blobUploadProgress
+                ? `آپلود ${blobUploadProgress.percentage}%`
+                : 'آپلود به Vercel Blob'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void syncBlobFiles()}
+            disabled={isSyncingBlob}
+            className="min-h-[38px] px-3 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-50 text-xs font-semibold text-slate-800 flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncingBlob ? 'animate-spin' : ''}`} />
+            <span>{isSyncingBlob ? 'در حال بروزرسانی...' : 'بروزرسانی لیست'}</span>
+          </button>
+        </div>
+      </div>
+
+      {blobError && (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-900 flex items-start justify-between gap-3">
+          <div className="leading-relaxed">{blobError}</div>
+          <button
+            type="button"
+            onClick={() => setBlobError(null)}
+            className="text-rose-700 hover:text-rose-900 cursor-pointer shrink-0"
+            aria-label="بستن خطای Blob"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Google Drive Folder Sync Bar (powerpoint1.vercel.app) */}
       <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -855,8 +1159,22 @@ export const FileLibraryView: React.FC = () => {
       </div>
 
       {driveError && (
-        <div className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-2.5 text-xs text-rose-900 flex items-center justify-between gap-2">
-          <span>{driveError}</span>
+        <div className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-900 flex items-start justify-between gap-3">
+          <div className="space-y-1.5 leading-relaxed">
+            <div>{driveError}</div>
+            {driveError.includes('auth/unauthorized-domain') && (
+              <div>
+                <a
+                  href={FIREBASE_AUTHORIZED_DOMAINS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-bold text-teal-800 underline hover:text-teal-950"
+                >
+                  باز کردن تنظیمات Authorized domains در Firebase Console
+                </a>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setDriveError(null)}
@@ -925,6 +1243,41 @@ export const FileLibraryView: React.FC = () => {
                   >
                     اجرا
                   </button>
+                  {file.blobUrl && (
+                    <>
+                      <a
+                        href={file.blobDownloadUrl || file.blobUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={file.name}
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        className={`p-1.5 rounded ${
+                          isRunning
+                            ? 'text-teal-300 hover:bg-slate-800'
+                            : 'text-teal-700 hover:bg-teal-100'
+                        }`}
+                        aria-label={`دانلود مستقیم ${file.name}`}
+                        title="دانلود مستقیم از Vercel Blob"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={(e) => void handleDeleteClick(file, e)}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        className={`p-1.5 rounded cursor-pointer ${
+                          isRunning
+                            ? 'text-rose-300 hover:bg-slate-800'
+                            : 'text-rose-600 hover:bg-rose-100'
+                        }`}
+                        aria-label="حذف فایل از Vercel Blob"
+                        title="حذف فایل"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
                 </div>
               );
             })}
@@ -967,13 +1320,23 @@ export const FileLibraryView: React.FC = () => {
               files.map((file, idx) => {
                 const isRunning = activeFileId === file.id;
                 const isSelected = selectedId === file.id;
-                const isUploading = Boolean(uploadingIds[file.id]);
+                const isUploadingDrive = Boolean(uploadingIds[file.id]);
+                const isUploadingBlob = Boolean(uploadingBlobIds[file.id]);
                 const sourceLabel =
-                  file.source === 'drive'
+                  file.source === 'blob'
+                    ? 'Vercel Blob'
+                    : file.source === 'drive'
                     ? 'گوگل درایو'
                     : file.isBuiltIn
                     ? 'فایل جلسه'
                     : 'حافظه محلی';
+                const uploadedDateLabel =
+                  file.source === 'blob' && file.createdAt > 1000
+                    ? new Intl.DateTimeFormat('fa-IR', {
+                        month: '2-digit',
+                        day: '2-digit',
+                      }).format(new Date(file.createdAt))
+                    : null;
 
                 return (
                   <div
@@ -1013,27 +1376,75 @@ export const FileLibraryView: React.FC = () => {
                     <div className="min-w-0 flex-1">
                       <div className="text-xs font-semibold truncate">{file.name}</div>
                       <div
-                        className={`text-[10.5px] mt-0.5 flex items-center gap-1 tabular-nums truncate ${
+                        className={`text-[10.5px] mt-0.5 flex flex-wrap items-center gap-1 tabular-nums ${
                           isRunning ? 'text-slate-300' : 'text-slate-500'
                         }`}
                       >
                         <span>{getFileTypeLabel(file.category, file.extension)}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{sourceLabel}</span>
+                        <span className={file.source === 'blob' && !isRunning ? 'text-teal-700 font-medium' : ''}>
+                          {sourceLabel}
+                        </span>
                         {file.size > 0 && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span>{formatFileSize(file.size)}</span>
                           </>
                         )}
+                        {uploadedDateLabel && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{uploadedDateLabel}</span>
+                          </>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {file.blobUrl && (
+                        <a
+                          href={file.blobDownloadUrl || file.blobUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          download={file.name}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className={`p-1 rounded transition-colors ${
+                            isRunning
+                              ? 'text-teal-300 hover:text-white hover:bg-slate-800'
+                              : 'text-teal-700 hover:text-teal-900 hover:bg-teal-50'
+                          }`}
+                          aria-label={`دانلود مستقیم ${file.name}`}
+                          title="دانلود مستقیم از Vercel Blob"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+
+                      {!file.blobUrl && blobConfigured && (
+                        <button
+                          type="button"
+                          disabled={isUploadingBlob}
+                          onClick={(e) => void handleUploadRecordToBlob(file, e)}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          className={`p-1 rounded transition-opacity cursor-pointer ${
+                            isRunning
+                              ? 'text-teal-300 hover:text-white hover:bg-slate-800'
+                              : 'text-slate-400 hover:text-teal-700 hover:bg-teal-50 opacity-0 group-hover:opacity-100'
+                          }`}
+                          aria-label="آپلود به Vercel Blob"
+                          title="ذخیره در Vercel Blob (library.json)"
+                        >
+                          <Upload
+                            className={`w-3.5 h-3.5 ${isUploadingBlob ? 'animate-pulse' : ''}`}
+                          />
+                        </button>
+                      )}
+
                       {driveToken && file.source !== 'drive' && (
                         <button
                           type="button"
-                          disabled={isUploading}
+                          disabled={isUploadingDrive}
                           onClick={(e) => void handleUploadRecordToDrive(file, e)}
                           onDoubleClick={(e) => e.stopPropagation()}
                           className={`p-1 rounded transition-opacity cursor-pointer ${
@@ -1045,19 +1456,21 @@ export const FileLibraryView: React.FC = () => {
                           title={`ذخیره در پوشه ${DRIVE_FOLDER_NAME}`}
                         >
                           <CloudUpload
-                            className={`w-3.5 h-3.5 ${isUploading ? 'animate-pulse' : ''}`}
+                            className={`w-3.5 h-3.5 ${isUploadingDrive ? 'animate-pulse' : ''}`}
                           />
                         </button>
                       )}
 
-                      {(!file.isBuiltIn || file.source === 'drive') && (
+                      {(!file.isBuiltIn || file.source === 'drive' || file.source === 'blob') && (
                         <button
                           type="button"
                           onClick={(e) => void handleDeleteClick(file, e)}
                           onDoubleClick={(e) => e.stopPropagation()}
-                          className={`p-1 rounded transition-opacity cursor-pointer ${
+                          className={`p-1 rounded transition-colors cursor-pointer ${
                             isRunning
                               ? 'text-slate-300 hover:text-white hover:bg-slate-800'
+                              : file.source === 'blob'
+                              ? 'text-slate-500 hover:text-rose-600 hover:bg-rose-50'
                               : 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 opacity-0 group-hover:opacity-100'
                           }`}
                           aria-label="حذف فایل"
@@ -1148,6 +1561,12 @@ export const FileLibraryView: React.FC = () => {
                         <span>{getFileTypeLabel(activeFile.category, activeFile.extension)}</span>
                         <span aria-hidden="true">·</span>
                         <span>{formatFileSize(activeFile.size)}</span>
+                        {activeFile.source === 'blob' && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-teal-300">Vercel Blob</span>
+                          </>
+                        )}
                         {activeFile.source === 'drive' && (
                           <>
                             <span aria-hidden="true">·</span>
@@ -1159,6 +1578,19 @@ export const FileLibraryView: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {!activeFile.blobUrl && blobConfigured && (
+                      <button
+                        type="button"
+                        disabled={Boolean(uploadingBlobIds[activeFile.id])}
+                        onClick={() => void handleUploadRecordToBlob(activeFile)}
+                        className="min-h-[34px] px-3 rounded-lg bg-teal-700 hover:bg-teal-600 disabled:opacity-60 text-white text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">
+                          {uploadingBlobIds[activeFile.id] ? 'در حال آپلود...' : 'ذخیره در Blob'}
+                        </span>
+                      </button>
+                    )}
                     {driveToken && activeFile.source !== 'drive' && (
                       <button
                         type="button"
@@ -1172,14 +1604,27 @@ export const FileLibraryView: React.FC = () => {
                         </span>
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => void handleDownloadFile(activeFile)}
-                      className="min-h-[34px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">دانلود</span>
-                    </button>
+                    {activeFile.blobUrl ? (
+                      <a
+                        href={activeFile.blobDownloadUrl || activeFile.blobUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        download={activeFile.name}
+                        className="min-h-[34px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">دانلود مستقیم</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadFile(activeFile)}
+                        className="min-h-[34px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">دانلود</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setActiveFileId(null)}
@@ -1672,14 +2117,57 @@ export const FileLibraryView: React.FC = () => {
                 JSON)
               </div>
               <div className="text-[11px] text-slate-500 whitespace-nowrap shrink-0">
-                {driveToken
+                {blobConfigured
+                  ? 'آپلود مستقیم به Vercel Blob و همگام‌سازی library.json در تمام دستگاه‌ها'
+                  : driveToken
                   ? `ذخیره‌سازی هم‌زمان در پوشه ${DRIVE_FOLDER_NAME} گوگل درایو`
-                  : 'فایل‌ها در حافظه مرورگر و پس از ورود، در گوگل درایو ذخیره می‌شوند'}
+                  : 'فایل‌ها در حافظه مرورگر، Vercel Blob و گوگل درایو قابل نگهداری هستند'}
               </div>
             </div>
           </section>
         </div>
       </div>
+
+      {/* Confirmation Dialog for Deleting a File from Vercel Blob */}
+      {pendingDeleteBlobFile && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="blob-delete-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <h3 id="blob-delete-title" className="text-sm sm:text-base font-bold text-slate-900">
+              حذف فایل از Vercel Blob
+            </h3>
+            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              آیا مطمئن هستید که می‌خواهید فایل{' '}
+              <strong className="text-slate-900 break-all">«{pendingDeleteBlobFile.name}»</strong>{' '}
+              را از فضای ابری Vercel Blob و فهرست{' '}
+              <span className="font-scientific font-semibold text-teal-800">library.json</span>{' '}
+              حذف کنید؟ این عملیات قابل بازگشت نیست.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isDeletingBlobFile}
+                onClick={() => setPendingDeleteBlobFile(null)}
+                className="min-h-[40px] px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingBlobFile}
+                onClick={() => void confirmDeleteBlobFile()}
+                className="min-h-[40px] px-4 rounded-lg bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              >
+                {isDeletingBlobFile ? 'در حال حذف...' : 'تأیید و حذف از Blob'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Mandatory User Confirmation Dialog for Deleting a Google Drive File */}
       {pendingDeleteDriveFile && (

@@ -4,6 +4,9 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import blobUploadHandler from './api/blob/upload.js';
+import blobLibraryHandler from './api/blob/library.js';
+import blobDeleteHandler from './api/blob/delete.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,6 +29,16 @@ function createTtsClient(apiKey: string) {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+
+  app.all('/api/blob/upload', (req, res) => {
+    void blobUploadHandler(req, res);
+  });
+  app.all('/api/blob/library', (req, res) => {
+    void blobLibraryHandler(req, res);
+  });
+  app.all('/api/blob/delete', (req, res) => {
+    void blobDeleteHandler(req, res);
+  });
 
   // Server-side Gemini Persian TTS endpoint for slide audio narration
   app.post('/api/tts', async (req, res) => {

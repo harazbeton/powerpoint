@@ -23,10 +23,12 @@ import { renderSlideToCanvas } from '../utils/slideCanvasRenderer';
 import { saveLibraryBlob } from '../utils/libraryStorage';
 import {
   DRIVE_FOLDER_NAME,
+  FIREBASE_AUTHORIZED_DOMAINS_URL,
   getDriveAccessToken,
   signInWithGoogleDrive,
   uploadBlobToDriveFolder,
 } from '../utils/googleDrive';
+import { fetchBlobLibrary, uploadFileToVercelBlob } from '../utils/vercelBlobLibrary';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface AudioVideoStudioProps {
@@ -484,15 +486,30 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
       const fileName = `ضبط-ارائه-کلاسی-${slides.length}-اسلاید-${stamp}.webm`;
       await saveLibraryBlob(recordedVideoBlob, fileName, 'video/webm');
 
+      let savedToBlob = false;
+      try {
+        const status = await fetchBlobLibrary();
+        if (status.configured) {
+          await uploadFileToVercelBlob(recordedVideoBlob, fileName, 'video/webm');
+          savedToBlob = true;
+        }
+      } catch {
+        // Keep local IndexedDB save intact if Vercel Blob upload fails
+      }
+
       const token = getDriveAccessToken();
       if (token) {
         await uploadBlobToDriveFolder(token, recordedVideoBlob, fileName, 'video/webm');
         setRecordingSavedNotice(
-          `فایل «${fileName}» در کتابخانه و پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو ذخیره شد.`
+          savedToBlob
+            ? `فایل «${fileName}» در کتابخانه، Vercel Blob (library.json) و پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو ذخیره شد.`
+            : `فایل «${fileName}» در کتابخانه و پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو ذخیره شد.`
         );
       } else {
         setRecordingSavedNotice(
-          `فایل «${fileName}» در کتابخانه فایل‌ها ذخیره شد (برای ذخیره در گوگل درایو، از کتابخانه یا دکمه زیر وارد گوگل شوید).`
+          savedToBlob
+            ? `فایل «${fileName}» در کتابخانه فایل‌ها و فضای ابری Vercel Blob (library.json) ذخیره شد.`
+            : `فایل «${fileName}» در کتابخانه فایل‌ها ذخیره شد (برای ذخیره در گوگل درایو، از کتابخانه یا دکمه زیر وارد گوگل شوید).`
         );
       }
     } catch (err) {
@@ -603,6 +620,22 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
               <FolderOpen className="w-3.5 h-3.5" />
               <span>مشاهده در کتابخانه فایل‌ها</span>
             </button>
+          )}
+        </div>
+      )}
+
+      {subMode === 'auto-player' && recorderError && (
+        <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+          <div>{recorderError}</div>
+          {recorderError.includes('auth/unauthorized-domain') && (
+            <a
+              href={FIREBASE_AUTHORIZED_DOMAINS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block font-bold text-teal-800 underline hover:text-teal-950"
+            >
+              باز کردن تنظیمات Authorized domains در Firebase Console
+            </a>
           )}
         </div>
       )}
@@ -960,8 +993,18 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
               )}
 
               {recorderError && (
-                <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-900">
-                  {recorderError}
+                <div className="bg-rose-50 border border-rose-200 rounded-lg p-3 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+                  <div>{recorderError}</div>
+                  {recorderError.includes('auth/unauthorized-domain') && (
+                    <a
+                      href={FIREBASE_AUTHORIZED_DOMAINS_URL}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-block font-bold text-teal-800 underline hover:text-teal-950"
+                    >
+                      باز کردن تنظیمات Authorized domains در Firebase Console
+                    </a>
+                  )}
                 </div>
               )}
             </div>
