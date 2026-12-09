@@ -6,23 +6,35 @@ import {
   ChevronRight,
   Download,
   Film,
+  FolderOpen,
   Mic,
   MicOff,
   Pause,
   Play,
+  Save,
   Square,
+  Trash2,
   Volume2,
   Video,
 } from 'lucide-react';
 import { PresentationSlide } from '../types/presentation';
 import { SlideCanvas } from './SlideCanvas';
 import { renderSlideToCanvas } from '../utils/slideCanvasRenderer';
+import { saveLibraryBlob } from '../utils/libraryStorage';
+import {
+  DRIVE_FOLDER_NAME,
+  getDriveAccessToken,
+  signInWithGoogleDrive,
+  uploadBlobToDriveFolder,
+} from '../utils/googleDrive';
+import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface AudioVideoStudioProps {
   slides: PresentationSlide[];
   currentIndex: number;
   onSelectIndex: (idx: number) => void;
   editionLabel: string;
+  onOpenLibrary?: () => void;
 }
 
 type StudioSubMode = 'auto-player' | 'live-recorder';
@@ -39,6 +51,7 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
   currentIndex,
   onSelectIndex,
   editionLabel,
+  onOpenLibrary,
 }) => {
   const [subMode, setSubMode] = useState<StudioSubMode>('auto-player');
   const [voiceName, setVoiceName] = useState<string>('Kore');
@@ -66,6 +79,9 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
   const [recordedVideoUrl, setRecordedVideoUrl] = useState<string | null>(null);
+  const [recordedVideoBlob, setRecordedVideoBlob] = useState<Blob | null>(null);
+  const [isSavingRecording, setIsSavingRecording] = useState<boolean>(false);
+  const [recordingSavedNotice, setRecordingSavedNotice] = useState<string | null>(null);
   const [recorderError, setRecorderError] = useState<string | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -311,8 +327,11 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
       recorder.stop();
       const videoBlob = await recordingDone;
       if (videoBlob.size > 0) {
+        if (recordedVideoUrl) URL.revokeObjectURL(recordedVideoUrl);
         const url = URL.createObjectURL(videoBlob);
+        setRecordedVideoBlob(videoBlob);
         setRecordedVideoUrl(url);
+        setRecordingSavedNotice(null);
         const a = document.createElement('a');
         a.href = url;
         a.download = `Presentation_Video_${slides.length}_Slides.webm`;
@@ -368,7 +387,12 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
 
   const startLiveRecording = async () => {
     setRecorderError(null);
+    if (recordedVideoUrl) {
+      URL.revokeObjectURL(recordedVideoUrl);
+    }
     setRecordedVideoUrl(null);
+    setRecordedVideoBlob(null);
+    setRecordingSavedNotice(null);
     setRecordingSeconds(0);
     recordedChunksRef.current = [];
 
@@ -410,7 +434,9 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
       recorder.onstop = () => {
         const blob = new Blob(recordedChunksRef.current, { type: 'video/webm' });
         const url = URL.createObjectURL(blob);
+        setRecordedVideoBlob(blob);
         setRecordedVideoUrl(url);
+        setRecordingSavedNotice(null);
         if (mediaStreamRef.current) {
           mediaStreamRef.current.getTracks().forEach((t) => t.stop());
           mediaStreamRef.current = null;
@@ -435,11 +461,153 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
     setIsRecording(false);
   };
 
+  const handleDeleteRecordedVideo = () => {
+    if (recordedVideoUrl) {
+      URL.revokeObjectURL(recordedVideoUrl);
+    }
+    setRecordedVideoUrl(null);
+    setRecordedVideoBlob(null);
+    setRecordingSavedNotice(null);
+    setRecordingSeconds(0);
+  };
+
+  const handleSaveRecordedVideoToLibrary = async () => {
+    if (!recordedVideoBlob || isSavingRecording) return;
+    setIsSavingRecording(true);
+    setRecorderError(null);
+    try {
+      const now = new Date();
+      const stamp = `${now.getHours().toString().padStart(2, '0')}-${now
+        .getMinutes()
+        .toString()
+        .padStart(2, '0')}`;
+      const fileName = `ضبط-ارائه-کلاسی-${slides.length}-اسلاید-${stamp}.webm`;
+      await saveLibraryBlob(recordedVideoBlob, fileName, 'video/webm');
+
+      const token = getDriveAccessToken();
+      if (token) {
+        await uploadBlobToDriveFolder(token, recordedVideoBlob, fileName, 'video/webm');
+        setRecordingSavedNotice(
+          `فایل «${fileName}» در کتابخانه و پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو ذخیره شد.`
+        );
+      } else {
+        setRecordingSavedNotice(
+          `فایل «${fileName}» در کتابخانه فایل‌ها ذخیره شد (برای ذخیره در گوگل درایو، از کتابخانه یا دکمه زیر وارد گوگل شوید).`
+        );
+      }
+    } catch (err) {
+      setRecorderError(
+        err instanceof Error ? err.message : 'ذخیره فایل ویدئویی در کتابخانه با خطا مواجه شد.'
+      );
+    } finally {
+      setIsSavingRecording(false);
+    }
+  };
+
+  const handleConnectDriveAndSave = async () => {
+    if (!recordedVideoBlob || isSavingRecording) return;
+    setIsSavingRecording(true);
+    setRecorderError(null);
+    try {
+      const { accessToken } = await signInWithGoogleDrive();
+      const now = new Date();
+      const stamp = `${now.getHours().toString().padStart(2, '0')}-${now
+        .getMinutes()
+        .toString()
+        .padStart(2, '0')}`;
+      const fileName = `ضبط-ارائه-کلاسی-${slides.length}-اسلاید-${stamp}.webm`;
+      await uploadBlobToDriveFolder(accessToken, recordedVideoBlob, fileName, 'video/webm');
+      setRecordingSavedNotice(
+        `فایل «${fileName}» در پوشه «${DRIVE_FOLDER_NAME}» گوگل درایو نیز ذخیره شد.`
+      );
+    } catch (err) {
+      setRecorderError(
+        err instanceof Error ? err.message : 'اتصال و ذخیره فایل در گوگل درایو ناموفق بود.'
+      );
+    } finally {
+      setIsSavingRecording(false);
+    }
+  };
+
   const formatTimer = (secs: number) => {
     const m = Math.floor(secs / 60);
     const s = secs % 60;
     return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   };
+
+  const recordedVideoCard = recordedVideoUrl ? (
+    <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h4 className="text-xs font-bold text-slate-900">پیش‌نمایش ویدئوی تولیدشده</h4>
+        {recordedVideoBlob && (
+          <span className="text-[11px] text-slate-500 tabular-nums">
+            {(recordedVideoBlob.size / (1024 * 1024)).toFixed(1)} مگابایت
+          </span>
+        )}
+      </div>
+      <video
+        src={recordedVideoUrl}
+        controls
+        playsInline
+        className="w-full aspect-video rounded-lg bg-black border border-slate-200"
+      />
+
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          onClick={() => void handleSaveRecordedVideoToLibrary()}
+          disabled={isSavingRecording || !recordedVideoBlob}
+          className="min-h-[40px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <Save className="w-3.5 h-3.5" />
+          <span>{isSavingRecording ? 'در حال ذخیره...' : 'ذخیره در کتابخانه'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleDeleteRecordedVideo}
+          className="min-h-[40px] px-3 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          <span>حذف ویدئو</span>
+        </button>
+      </div>
+
+      <a
+        href={recordedVideoUrl}
+        download={`Class_Presentation_Recording_${slides.length}_Slides.webm`}
+        className="w-full min-h-[42px] rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+      >
+        <Download className="w-4 h-4" />
+        <span>دانلود فایل ویدئویی (.webm)</span>
+      </a>
+
+      {recordingSavedNotice && (
+        <div className="rounded-lg border border-teal-200 bg-teal-50 p-2.5 text-xs text-teal-900 space-y-2">
+          <div>{recordingSavedNotice}</div>
+          {!getDriveAccessToken() && (
+            <div className="pt-1">
+              <GoogleSignInButton
+                onClick={() => void handleConnectDriveAndSave()}
+                disabled={isSavingRecording}
+                label="ذخیره در گوگل درایو (Sign in with Google)"
+              />
+            </div>
+          )}
+          {onOpenLibrary && (
+            <button
+              type="button"
+              onClick={onOpenLibrary}
+              className="w-full min-h-[34px] rounded-md bg-white border border-teal-300 hover:bg-teal-100 text-teal-900 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>مشاهده در کتابخانه فایل‌ها</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -675,6 +843,7 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
                 </div>
               )}
             </div>
+            {recordedVideoCard}
           </div>
         </div>
       ) : (
@@ -797,25 +966,7 @@ export const AudioVideoStudio: React.FC<AudioVideoStudioProps> = ({
               )}
             </div>
 
-            {recordedVideoUrl && (
-              <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-                <h4 className="text-xs font-bold text-slate-900">پیش‌نمایش ویدئوی ضبط‌شده</h4>
-                <video
-                  src={recordedVideoUrl}
-                  controls
-                  playsInline
-                  className="w-full aspect-video rounded-lg bg-black border border-slate-200"
-                />
-                <a
-                  href={recordedVideoUrl}
-                  download={`Class_Presentation_Recording_${slides.length}_Slides.webm`}
-                  className="w-full min-h-[42px] rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>دانلود فایل ویدئویی (.webm)</span>
-                </a>
-              </div>
-            )}
+            {recordedVideoCard}
           </div>
         </div>
       )}

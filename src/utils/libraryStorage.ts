@@ -1,4 +1,4 @@
-export type LibraryFileCategory = 'audio' | 'video' | 'office' | 'document' | 'image';
+export type LibraryFileCategory = 'audio' | 'video' | 'office' | 'document' | 'image' | 'web';
 
 export interface LibraryFileRecord {
   id: string;
@@ -11,6 +11,10 @@ export interface LibraryFileRecord {
   blob?: Blob;
   builtInUrl?: string;
   isBuiltIn?: boolean;
+  sessionEdition?: 'class' | 'full';
+  source?: 'local' | 'builtin' | 'drive';
+  driveFileId?: string;
+  driveWebViewLink?: string;
 }
 
 const DB_NAME = 'stem_cells_file_library_v1';
@@ -19,13 +23,35 @@ const DB_VERSION = 1;
 
 export const BUILT_IN_LIBRARY_FILES: LibraryFileRecord[] = [
   {
+    id: 'builtin-session-class-pptx',
+    name: 'ارائه کلاسی - سلول‌های بنیادی در درمان سرطان (۲۵ اسلاید).pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    extension: 'pptx',
+    size: 185000,
+    category: 'office',
+    createdAt: 1,
+    isBuiltIn: true,
+    sessionEdition: 'class',
+  },
+  {
+    id: 'builtin-session-full-pptx',
+    name: 'نسخه جامع مقاله - سلول‌های بنیادی در درمان سرطان (۳۴ اسلاید).pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    extension: 'pptx',
+    size: 245000,
+    category: 'office',
+    createdAt: 2,
+    isBuiltIn: true,
+    sessionEdition: 'full',
+  },
+  {
     id: 'builtin-article-pdf',
     name: 'مقاله اصلی - نقش سلول‌های بنیادی در درمان سرطان.pdf',
     mimeType: 'application/pdf',
     extension: 'pdf',
     size: 1620000,
     category: 'document',
-    createdAt: 1,
+    createdAt: 3,
     builtInUrl: '/assets/aistudio/____________________________________________________________c0330b05.pdf',
     isBuiltIn: true,
   },
@@ -36,7 +62,7 @@ export const BUILT_IN_LIBRARY_FILES: LibraryFileRecord[] = [
     extension: 'mp4',
     size: 1480000,
     category: 'video',
-    createdAt: 2,
+    createdAt: 4,
     builtInUrl: '/assets/aistudio/5469a581735ab3c515ef0d8e3c1584ea73939165-720p_fca0a84f.mp4',
     isBuiltIn: true,
   },
@@ -47,7 +73,7 @@ export const BUILT_IN_LIBRARY_FILES: LibraryFileRecord[] = [
     extension: 'jpg',
     size: 195000,
     category: 'image',
-    createdAt: 3,
+    createdAt: 5,
     builtInUrl: '/assets/aistudio/photo_2026-12-07_20-19-55_ad4a3f1f.jpg',
     isBuiltIn: true,
   },
@@ -68,6 +94,7 @@ const OFFICE_EXTENSIONS = new Set([
   'odp',
   'rtf',
 ]);
+const WEB_EXTENSIONS = new Set(['html', 'htm']);
 const DOCUMENT_EXTENSIONS = new Set(['pdf', 'txt', 'md', 'json', 'xml', 'log', 'tex']);
 const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'bmp']);
 
@@ -89,6 +116,9 @@ export function classifyFile(name: string, mimeType: string): {
   }
   if (VIDEO_EXTENSIONS.has(extension) || mime.startsWith('video/')) {
     return { extension, category: 'video' };
+  }
+  if (WEB_EXTENSIONS.has(extension) || mime === 'text/html') {
+    return { extension, category: 'web' };
   }
   if (
     OFFICE_EXTENSIONS.has(extension) ||
@@ -112,6 +142,7 @@ export function classifyFile(name: string, mimeType: string): {
 
 export function getFileTypeLabel(category: LibraryFileCategory, extension: string): string {
   const ext = extension.toUpperCase();
+  if (category === 'web') return 'صفحه وب (HTML)';
   if (extension === 'doc' || extension === 'docx') return `Word (${ext})`;
   if (extension === 'xls' || extension === 'xlsx' || extension === 'csv') return `Excel (${ext})`;
   if (extension === 'ppt' || extension === 'pptx') return `PowerPoint (${ext})`;
@@ -166,17 +197,22 @@ export async function getAllLibraryFiles(): Promise<LibraryFileRecord[]> {
   }
 }
 
-export async function saveLibraryFile(file: File): Promise<LibraryFileRecord> {
-  const { extension, category } = classifyFile(file.name, file.type);
+export async function saveLibraryBlob(
+  blob: Blob,
+  name: string,
+  mimeType?: string
+): Promise<LibraryFileRecord> {
+  const effectiveMime = mimeType || blob.type || 'application/octet-stream';
+  const { extension, category } = classifyFile(name, effectiveMime);
   const record: LibraryFileRecord = {
     id: `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    name: file.name,
-    mimeType: file.type || 'application/octet-stream',
+    name,
+    mimeType: effectiveMime,
     extension,
-    size: file.size,
+    size: blob.size,
     category,
     createdAt: Date.now(),
-    blob: file,
+    blob,
     isBuiltIn: false,
   };
 
@@ -191,10 +227,14 @@ export async function saveLibraryFile(file: File): Promise<LibraryFileRecord> {
     });
     db.close();
   } catch {
-    // Even if IndexedDB is blocked in private mode, return the in-memory record for the current session.
+    // Fallback to in-memory record for the current session if IndexedDB is restricted.
   }
 
   return record;
+}
+
+export async function saveLibraryFile(file: File): Promise<LibraryFileRecord> {
+  return saveLibraryBlob(file, file.name, file.type);
 }
 
 export async function deleteLibraryFile(id: string): Promise<void> {

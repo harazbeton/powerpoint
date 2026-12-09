@@ -17,11 +17,10 @@ const ACCENT_HEX: Record<string, { bg: string; border: string; title: string }> 
   slate: { bg: 'F8FAFC', border: 'E2E8F0', title: '0F172A' },
 };
 
-export async function exportPresentationToPptx(
+function buildPptxInstance(
   slides: PresentationSlide[],
-  editionTitle: string,
-  fileName: string
-): Promise<void> {
+  editionTitle: string
+): PptxGenJS {
   const pptx = new PptxGenJS();
   pptx.layout = 'LAYOUT_16x9';
   pptx.rtlMode = true;
@@ -908,8 +907,28 @@ export async function exportPresentationToPptx(
       });
     }
   }
+  return pptx;
+}
 
+export async function exportPresentationToPptx(
+  slides: PresentationSlide[],
+  editionTitle: string,
+  fileName: string
+): Promise<void> {
+  const pptx = buildPptxInstance(slides, editionTitle);
   await pptx.writeFile({ fileName });
+}
+
+export async function exportPresentationToPptxBlob(
+  slides: PresentationSlide[],
+  editionTitle: string
+): Promise<Blob> {
+  const pptx = buildPptxInstance(slides, editionTitle);
+  const output = await pptx.write({ outputType: 'blob' });
+  if (output instanceof Blob) return output;
+  return new Blob([output as ArrayBuffer], {
+    type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  });
 }
 
 export function exportSpeakerNotesTxt(

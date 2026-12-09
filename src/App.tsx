@@ -533,6 +533,7 @@ export default function App() {
             currentIndex={currentIndex}
             onSelectIndex={setCurrentIndex}
             editionLabel={editionLabel}
+            onOpenLibrary={() => setViewMode('library')}
           />
         ) : viewMode === 'grid' ? (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
