@@ -10,16 +10,18 @@ const __dirname = path.dirname(__filename);
 
 const ALLOWED_VOICES = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
-// Dedicated v1beta client for Gemini 3.8 TTS (required for speechMetadata and speechConfig)
-const ttsAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+// Lazily initialize v1beta client for Gemini 3.8 TTS so server startup never depends on GEMINI_API_KEY at boot
+function createTtsClient(apiKey: string) {
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: 'v1beta',
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
     },
-  },
-});
+  });
+}
 
 async function startServer() {
   const app = express();
@@ -48,6 +50,7 @@ async function startServer() {
           ? req.body.voiceName
           : 'Kore';
 
+      const ttsAi = createTtsClient(apiKey);
       const response = await ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: [

@@ -6,6 +6,7 @@ import {
   Check,
   Download,
   FileText,
+  FolderOpen,
   Grid,
   Maximize2,
   Minimize2,
@@ -18,9 +19,10 @@ import { FULL_SLIDES } from './data/fullSlides';
 import { EditionId, PresentationSlide } from './types/presentation';
 import { ScaledSlidePreview, SlideCanvas } from './components/SlideCanvas';
 import { AudioVideoStudio } from './components/AudioVideoStudio';
+import { FileLibraryView } from './components/FileLibraryView';
 import { exportPresentationToPptx, exportSpeakerNotesTxt } from './utils/exportPptx';
 
-type ViewMode = 'studio' | 'grid' | 'av';
+type ViewMode = 'studio' | 'grid' | 'av' | 'library';
 
 export default function App() {
   const [edition, setEdition] = useState<EditionId>('class');
@@ -325,7 +327,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col pb-20 md:pb-0">
+    <div className={`min-h-screen bg-slate-50 text-slate-900 flex flex-col ${viewMode === 'studio' ? 'pb-20 md:pb-0' : ''}`}>
       {/* Top Bar Contract: Non-sticky on mobile (keeps sticky height <15%), sticky on md+ */}
       <header className="bg-white border-b border-slate-200 relative md:sticky md:top-0 z-30">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex items-center justify-between gap-3 md:gap-8">
@@ -341,7 +343,7 @@ export default function App() {
             سلول‌های بنیادی در درمان سرطان
           </button>
 
-          {/* Zone 2: 4 concise single-line text nav links (Desktop) */}
+          {/* Zone 2: 5 concise single-line text nav links (Desktop) */}
           <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600">
             <button
               type="button"
@@ -370,6 +372,17 @@ export default function App() {
               className="hover:text-teal-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               منابع مقاله
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('library')}
+              className={`transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                viewMode === 'library'
+                  ? 'text-teal-700 font-bold'
+                  : 'hover:text-teal-700'
+              }`}
+            >
+              کتابخانه فایل‌ها
             </button>
           </nav>
 
@@ -430,7 +443,7 @@ export default function App() {
 
           {/* View Mode & Presentation Tools */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="grid grid-cols-3 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg flex-1 sm:flex-initial">
+            <div className="grid grid-cols-2 sm:flex items-center gap-1 p-1 bg-slate-100 rounded-lg flex-1 sm:flex-initial">
               <button
                 type="button"
                 onClick={() => setViewMode('studio')}
@@ -467,6 +480,18 @@ export default function App() {
                 <Volume2 className="w-3.5 h-3.5 text-teal-700" />
                 <span>صوتی و ویدئویی</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('library')}
+                className={`px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'library'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-teal-700" />
+                <span>کتابخانه فایل‌ها</span>
+              </button>
             </div>
 
             <button
@@ -500,7 +525,9 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-5">
-        {viewMode === 'av' ? (
+        {viewMode === 'library' ? (
+          <FileLibraryView />
+        ) : viewMode === 'av' ? (
           <AudioVideoStudio
             slides={slides}
             currentIndex={currentIndex}
@@ -757,41 +784,43 @@ export default function App() {
       </main>
 
       {/* Mobile Ergonomic Thumb-Zone Bottom Bar (<= 56px tall, single sticky bar on mobile < 9% viewport) */}
-      <div className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 h-14 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={goPrev}
-          disabled={currentIndex === 0}
-          className="min-h-[44px] min-w-[78px] px-3 rounded-lg border border-slate-200 bg-white text-slate-800 disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
-        >
-          <ChevronRight className="w-4 h-4" />
-          <span>قبلی</span>
-        </button>
+      {viewMode === 'studio' && (
+        <div className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 h-14 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={goPrev}
+            disabled={currentIndex === 0}
+            className="min-h-[44px] min-w-[78px] px-3 rounded-lg border border-slate-200 bg-white text-slate-800 disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <ChevronRight className="w-4 h-4" />
+            <span>قبلی</span>
+          </button>
 
-        <div className="text-xs font-bold text-slate-800 tabular-nums">
-          {currentSlide.number} / {slides.length}
+          <div className="text-xs font-bold text-slate-800 tabular-nums">
+            {currentSlide.number} / {slides.length}
+          </div>
+
+          <button
+            type="button"
+            onClick={goNext}
+            disabled={currentIndex === slides.length - 1}
+            className="min-h-[44px] min-w-[78px] px-3 rounded-lg bg-teal-700 text-white disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
+          >
+            <span>بعدی</span>
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsFullscreen(true)}
+            className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg bg-slate-900 text-white flex items-center justify-center cursor-pointer"
+            aria-label="پخش تمام‌صفحه"
+            title="پخش تمام‌صفحه"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
         </div>
-
-        <button
-          type="button"
-          onClick={goNext}
-          disabled={currentIndex === slides.length - 1}
-          className="min-h-[44px] min-w-[78px] px-3 rounded-lg bg-teal-700 text-white disabled:opacity-40 text-xs font-semibold flex items-center justify-center gap-1 cursor-pointer"
-        >
-          <span>بعدی</span>
-          <ChevronLeft className="w-4 h-4" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setIsFullscreen(true)}
-          className="min-h-[44px] min-w-[44px] px-2.5 rounded-lg bg-slate-900 text-white flex items-center justify-center cursor-pointer"
-          aria-label="پخش تمام‌صفحه"
-          title="پخش تمام‌صفحه"
-        >
-          <Maximize2 className="w-4 h-4" />
-        </button>
-      </div>
+      )}
     </div>
   );
 }
