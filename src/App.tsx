@@ -13,6 +13,7 @@ import {
   Mic,
   Presentation,
   Volume2,
+  Wand2,
 } from 'lucide-react';
 import { CLASS_SLIDES } from './data/classSlides';
 import { FULL_SLIDES } from './data/fullSlides';
@@ -20,9 +21,10 @@ import { EditionId, PresentationSlide } from './types/presentation';
 import { ScaledSlidePreview, SlideCanvas } from './components/SlideCanvas';
 import { AudioVideoStudio } from './components/AudioVideoStudio';
 import { FileLibraryView } from './components/FileLibraryView';
+import { ContentStudioView } from './components/ContentStudioView';
 import { exportPresentationToPptx, exportSpeakerNotesTxt } from './utils/exportPptx';
 
-type ViewMode = 'studio' | 'grid' | 'av' | 'library';
+type ViewMode = 'studio' | 'grid' | 'av' | 'content-studio' | 'library';
 
 export default function App() {
   const [edition, setEdition] = useState<EditionId>('class');
@@ -482,8 +484,20 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setViewMode('library')}
+                onClick={() => setViewMode('content-studio')}
                 className={`px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  viewMode === 'content-studio'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Wand2 className="w-3.5 h-3.5 text-teal-700" />
+                <span>استودیوی محتوا</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('library')}
+                className={`col-span-2 sm:col-span-1 px-2.5 sm:px-3 min-h-[40px] text-xs font-medium rounded-md flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   viewMode === 'library'
                     ? 'bg-white text-slate-900 shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
@@ -527,6 +541,8 @@ export default function App() {
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-3 sm:px-6 py-4 sm:py-5">
         {viewMode === 'library' ? (
           <FileLibraryView />
+        ) : viewMode === 'content-studio' ? (
+          <ContentStudioView onOpenLibrary={() => setViewMode('library')} />
         ) : viewMode === 'av' ? (
           <AudioVideoStudio
             slides={slides}

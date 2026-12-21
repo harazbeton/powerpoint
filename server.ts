@@ -7,6 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 import blobUploadHandler from './api/blob/upload.js';
 import blobLibraryHandler from './api/blob/library.js';
 import blobDeleteHandler from './api/blob/delete.js';
+import studioGenerateHandler from './api/studio/generate.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,6 +29,10 @@ function createTtsClient(apiKey: string) {
 
 async function startServer() {
   const app = express();
+  // Use a larger body parser only for the PDF studio endpoint before the default 1mb parser
+  app.post('/api/studio/generate', express.json({ limit: '6mb' }), (req, res) => {
+    void studioGenerateHandler(req, res);
+  });
   app.use(express.json({ limit: '1mb' }));
 
   app.all('/api/blob/upload', (req, res) => {
