@@ -1,17 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PDFDocument } from 'pdf-lib';
 import {
+  Brain,
   Check,
   Code2,
+  Compass,
   Copy,
   Download,
   Edit3,
   Eye,
   FileText,
+  Film,
   FolderOpen,
+  Gamepad2,
+  GraduationCap,
   Layers,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
   Trash2,
@@ -19,17 +25,22 @@ import {
   Wand2,
 } from 'lucide-react';
 import {
+  buildAnalysisPrompt,
   buildSuggestedFileName,
   buildTeacherPrompt,
+  ConceptAnalysisResult,
   EDU_CONTENT_TYPES,
   EDU_DIFFICULTY_OPTIONS,
   EDU_GRADE_OPTIONS,
+  EDU_TEACHING_METHODS,
   EduContentTypeId,
   EduDifficultyId,
+  EduTeachingMethodId,
   extractHtmlFromResponse,
   getContentTypeMeta,
   getDifficultyMeta,
   getGradeMeta,
+  getTeachingMethodMeta,
   QUICK_TEACHER_SUGGESTIONS,
   toPersianDigits,
 } from '../utils/eduStudioPrompts';
@@ -40,10 +51,16 @@ import {
   saveLibraryBlob,
 } from '../utils/libraryStorage';
 import { fetchBlobLibrary, uploadFileToVercelBlob } from '../utils/vercelBlobLibrary';
-import { DRIVE_FOLDER_NAME, getDriveAccessToken, uploadBlobToDriveFolder } from '../utils/googleDrive';
+import {
+  DRIVE_FOLDER_NAME,
+  getDriveAccessToken,
+  uploadBlobToDriveFolder,
+} from '../utils/googleDrive';
 
 type StudioMode = 'ai-direct' | 'prompt-builder';
+type InputSourceTab = 'pdf' | 'text' | 'topic';
 type PreviewTab = 'preview' | 'source' | 'edit';
+type PromptStageTab = 'analysis' | 'generation';
 
 interface ContentStudioViewProps {
   onOpenLibrary?: () => void;
@@ -69,16 +86,28 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function getFormatIcon(id: EduContentTypeId, className = 'w-4 h-4') {
+  if (id === 'video-storyboard') return <Film className={className} />;
+  if (id === 'game-html') return <Gamepad2 className={className} />;
+  if (id === 'smart-tutor-html') return <GraduationCap className={className} />;
+  if (id === 'interactive-html') return <Compass className={className} />;
+  return <FileText className={className} />;
+}
+
 export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibrary }) => {
   const [studioMode, setStudioMode] = useState<StudioMode>('ai-direct');
+  const [inputTab, setInputTab] = useState<InputSourceTab>('pdf');
+  const [promptStageTab, setPromptStageTab] = useState<PromptStageTab>('analysis');
 
-  // Form Configuration
+  // Lesson Configuration
   const [contentType, setContentType] = useState<EduContentTypeId>('interactive-html');
+  const [selectedMethod, setSelectedMethod] = useState<EduTeachingMethodId | 'auto'>('auto');
   const [gradeId, setGradeId] = useState<string>('grade-3');
   const [subject, setSubject] = useState<string>('ریاضی');
   const [lessonTitle, setLessonTitle] = useState<string>('');
+  const [rawText, setRawText] = useState<string>('');
   const [difficulty, setDifficulty] = useState<EduDifficultyId>('standard');
-  const [questionCount, setQuestionCount] = useState<number>(8);
+  const [questionCount, setQuestionCount] = useState<number>(6);
   const [includeAnswerKey, setIncludeAnswerKey] = useState<boolean>(true);
   const [teacherPrompt, setTeacherPrompt] = useState<string>('');
 
@@ -90,7 +119,18 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [libraryPdfs, setLibraryPdfs] = useState<LibraryFileRecord[]>([]);
 
-  // Generation & Output State
+  // Concept Analysis State (Step 1)
+  const [analysis, setAnalysis] = useState<ConceptAnalysisResult | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
+  // Adaptive Reteaching Focus State (Step 4)
+  const [activeRemediation, setActiveRemediation] = useState<{
+    misconception: string;
+    reteachApproach: string;
+  } | null>(null);
+
+  // Content Generation & Preview State
   const [generatedContent, setGeneratedContent] = useState<string>('');
   const [generatedFormat, setGeneratedFormat] = useState<'html' | 'text'>('html');
   const [customFileName, setCustomFileName] = useState<string>('');
@@ -99,7 +139,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
 
-  // Iterative revision (AI Direct mode)
+  // Iterative revision
   const [revisionText, setRevisionText] = useState<string>('');
 
   // Prompt Builder mode state
@@ -116,6 +156,12 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   const activeMeta = useMemo(() => getContentTypeMeta(contentType), [contentType]);
   const activeGrade = useMemo(() => getGradeMeta(gradeId), [gradeId]);
   const activeDifficulty = useMemo(() => getDifficultyMeta(difficulty), [difficulty]);
+  const resolvedMethodId: EduTeachingMethodId =
+    selectedMethod === 'auto' ? analysis?.recommendedMethod || 'visual' : selectedMethod;
+  const activeMethodMeta = useMemo(
+    () => getTeachingMethodMeta(resolvedMethodId),
+    [resolvedMethodId]
+  );
 
   const effectivePageRange = useMemo(() => {
     if (!sourcePdf) return '';
@@ -127,6 +173,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   const promptConfig = useMemo(
     () => ({
       contentType,
+      teachingMethod: selectedMethod,
       gradeId,
       subject,
       lessonTitle,
@@ -135,10 +182,12 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
       questionCount,
       includeAnswerKey,
       teacherPrompt,
+      rawText,
       sourceFileName: sourcePdf?.name,
     }),
     [
       contentType,
+      selectedMethod,
       gradeId,
       subject,
       lessonTitle,
@@ -147,19 +196,26 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
       questionCount,
       includeAnswerKey,
       teacherPrompt,
+      rawText,
       sourcePdf?.name,
     ]
   );
 
-  const assembledPrompt = useMemo(() => buildTeacherPrompt(promptConfig), [promptConfig]);
+  const analysisPromptText = useMemo(() => buildAnalysisPrompt(promptConfig), [promptConfig]);
+  const generationPromptText = useMemo(
+    () => buildTeacherPrompt(promptConfig, analysis, activeRemediation),
+    [promptConfig, analysis, activeRemediation]
+  );
 
   useEffect(() => {
     if (!isFileNameEdited) {
-      setCustomFileName(buildSuggestedFileName(promptConfig));
+      setCustomFileName(
+        buildSuggestedFileName(promptConfig, activeRemediation ? 'remediation' : undefined)
+      );
     }
-  }, [promptConfig, isFileNameEdited]);
+  }, [promptConfig, activeRemediation, isFileNameEdited]);
 
-  // Discover existing PDF files in local library & Vercel Blob so teachers can reuse them directly
+  // Load PDFs available in local library & Vercel Blob
   useEffect(() => {
     let mounted = true;
     const loadAvailablePdfs = async () => {
@@ -171,7 +227,10 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
         if (!mounted) return;
         const localPdfs = localAll.filter((f) => f.extension === 'pdf');
         const blobPdfs: LibraryFileRecord[] = blobRes.items
-          .filter((item) => item.name.toLowerCase().endsWith('.pdf') || item.contentType === 'application/pdf')
+          .filter(
+            (item) =>
+              item.name.toLowerCase().endsWith('.pdf') || item.contentType === 'application/pdf'
+          )
           .map((item) => ({
             id: item.id,
             name: item.name,
@@ -187,7 +246,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
           }));
         setLibraryPdfs([...blobPdfs, ...localPdfs]);
       } catch {
-        // Silently ignore optional library discovery failures
+        // Optional discovery failure ignored gracefully
       }
     };
     void loadAvailablePdfs();
@@ -214,6 +273,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
       });
       setPageStart(1);
       setPageEnd(Math.min(3, totalPages));
+      setAnalysis(null);
     } catch (err) {
       setPdfError(
         err instanceof Error
@@ -268,8 +328,11 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
     const start = Math.max(1, Math.min(pageStart, sourcePdf.totalPages));
     const end = Math.max(start, Math.min(pageEnd, sourcePdf.totalPages));
 
-    // Use original bytes directly when whole PDF is small and all pages are selected
-    if (start === 1 && end === sourcePdf.totalPages && sourcePdf.bytes.byteLength <= MAX_SLICED_PDF_BYTES) {
+    if (
+      start === 1 &&
+      end === sourcePdf.totalPages &&
+      sourcePdf.bytes.byteLength <= MAX_SLICED_PDF_BYTES
+    ) {
       return uint8ArrayToBase64(sourcePdf.bytes);
     }
 
@@ -285,35 +348,113 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
 
     if (slicedBytes.byteLength > MAX_SLICED_PDF_BYTES) {
       throw new Error(
-        `حجم صفحات انتخاب‌شده (${formatFileSize(slicedBytes.byteLength)}) زیاد است. لطفاً بازه صفحات کوچک‌تری (مثلاً ۲ تا ۵ صفحه) انتخاب کنید تا بدون خطا پردازش شود.`
+        `حجم صفحات انتخاب‌شده (${formatFileSize(slicedBytes.byteLength)}) زیاد است. لطفاً بازه صفحات کوچک‌تری (مثلاً ۲ تا ۵ صفحه) انتخاب کنید.`
       );
     }
 
     return uint8ArrayToBase64(slicedBytes);
   }, [sourcePdf, pageStart, pageEnd]);
 
-  const handleGenerateDirect = async (withRevision = false) => {
+  const handleAnalyzeConcept = async () => {
+    setAnalysisError(null);
+    setGenerateError(null);
+    setIsAnalyzing(true);
+    setActiveRemediation(null);
+
+    try {
+      const pdfBase64 = inputTab === 'pdf' ? await buildSlicedPdfBase64() : undefined;
+      const response = await fetch('/api/studio/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gradeLabel: activeGrade.label,
+          ageRange: activeGrade.ageRange,
+          subject,
+          lessonTitle,
+          pageRange: effectivePageRange,
+          rawText: inputTab === 'text' ? rawText : undefined,
+          teacherPrompt,
+          pdfBase64,
+        }),
+      });
+
+      const data = (await response.json().catch(() => ({}))) as {
+        analysis?: ConceptAnalysisResult;
+        error?: string;
+      };
+
+      if (!response.ok || !data.analysis) {
+        throw new Error(data.error || 'تحلیل هوشمند مفهوم با خطا مواجه شد.');
+      }
+
+      const result = data.analysis;
+      setAnalysis(result);
+      setDifficulty(result.difficultyLevel || 'standard');
+      setSelectedMethod(result.recommendedMethod || 'visual');
+      if (EDU_CONTENT_TYPES.some((t) => t.id === result.recommendedFormat)) {
+        setContentType(result.recommendedFormat);
+      }
+      setIsFileNameEdited(false);
+    } catch (err) {
+      setAnalysisError(
+        err instanceof Error ? err.message : 'خطای غیرمنتظره در تحلیل هوشمند مفهوم.'
+      );
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleGenerateContent = async (
+    options?: {
+      withRevision?: boolean;
+      overrideFormat?: EduContentTypeId;
+      overrideMethod?: EduTeachingMethodId;
+      remediation?: { misconception: string; reteachApproach: string } | null;
+    }
+  ) => {
+    const withRevision = Boolean(options?.withRevision);
+    const targetFormat = options?.overrideFormat || contentType;
+    const targetMethod = options?.overrideMethod || resolvedMethodId;
+    const targetRemediation =
+      options?.remediation !== undefined ? options.remediation : activeRemediation;
+
+    if (options?.overrideFormat) setContentType(options.overrideFormat);
+    if (options?.overrideMethod) setSelectedMethod(options.overrideMethod);
+    if (options?.remediation !== undefined) setActiveRemediation(options.remediation);
+
+    const requestPrompt = buildTeacherPrompt(
+      {
+        ...promptConfig,
+        contentType: targetFormat,
+        teachingMethod: targetMethod,
+      },
+      analysis,
+      targetRemediation
+    );
+
     setGenerateError(null);
     setSaveNotice(null);
     setSaveError(null);
     setIsGenerating(true);
 
     try {
-      const pdfBase64 = await buildSlicedPdfBase64();
+      const pdfBase64 = inputTab === 'pdf' ? await buildSlicedPdfBase64() : undefined;
       const response = await fetch('/api/studio/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contentType,
+          contentType: targetFormat,
+          teachingMethod: targetMethod,
           gradeLabel: activeGrade.label,
           ageRange: activeGrade.ageRange,
           subject,
           lessonTitle,
           pageRange: effectivePageRange,
-          difficultyLabel: activeDifficulty.label,
+          difficultyLabel: targetRemediation ? 'آسان / آموزش مجدد' : activeDifficulty.label,
           questionCount,
           includeAnswerKey,
-          prompt: assembledPrompt,
+          prompt: requestPrompt,
+          rawText: inputTab === 'text' ? rawText : undefined,
           pdfBase64,
           previousContent: withRevision ? generatedContent : undefined,
           revisionInstruction: withRevision ? revisionText.trim() : undefined,
@@ -336,6 +477,9 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
       if (withRevision) {
         setRevisionText('');
       }
+      if (targetRemediation) {
+        setIsFileNameEdited(false);
+      }
     } catch (err) {
       setGenerateError(
         err instanceof Error ? err.message : 'خطای غیرمنتظره در تولید محتوای آموزشی.'
@@ -345,9 +489,9 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
     }
   };
 
-  const handleCopyPrompt = async () => {
+  const handleCopyText = async (text: string) => {
     try {
-      await navigator.clipboard.writeText(assembledPrompt);
+      await navigator.clipboard.writeText(text);
       setCopiedPrompt(true);
       setTimeout(() => setCopiedPrompt(false), 2000);
     } catch {
@@ -368,10 +512,18 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   };
 
   const getFinalFileName = () => {
-    const fallback = buildSuggestedFileName(promptConfig);
+    const fallback = buildSuggestedFileName(
+      promptConfig,
+      activeRemediation ? 'remediation' : undefined
+    );
     const raw = customFileName.trim() || fallback;
     const expectedExt = generatedFormat === 'html' ? '.html' : '.txt';
-    if (raw.toLowerCase().endsWith('.html') || raw.toLowerCase().endsWith('.htm') || raw.toLowerCase().endsWith('.txt') || raw.toLowerCase().endsWith('.md')) {
+    if (
+      raw.toLowerCase().endsWith('.html') ||
+      raw.toLowerCase().endsWith('.htm') ||
+      raw.toLowerCase().endsWith('.txt') ||
+      raw.toLowerCase().endsWith('.md')
+    ) {
       return raw;
     }
     return `${raw}${expectedExt}`;
@@ -401,21 +553,16 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
 
     try {
       const fileName = getFinalFileName();
-      const mimeType =
-        generatedFormat === 'html' ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8';
-      const blob = new Blob([generatedContent], { type: mimeType });
+      const plainMime = generatedFormat === 'html' ? 'text/html' : 'text/plain';
+      const blob = new Blob([generatedContent], { type: `${plainMime};charset=utf-8` });
 
-      await saveLibraryBlob(blob, fileName, generatedFormat === 'html' ? 'text/html' : 'text/plain');
+      await saveLibraryBlob(blob, fileName, plainMime);
 
       let savedBlob = false;
       try {
         const blobStatus = await fetchBlobLibrary();
         if (blobStatus.configured) {
-          await uploadFileToVercelBlob(
-            blob,
-            fileName,
-            generatedFormat === 'html' ? 'text/html' : 'text/plain'
-          );
+          await uploadFileToVercelBlob(blob, fileName, plainMime);
           savedBlob = true;
         }
       } catch {
@@ -426,12 +573,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
       const driveToken = getDriveAccessToken();
       if (driveToken) {
         try {
-          await uploadBlobToDriveFolder(
-            driveToken,
-            blob,
-            fileName,
-            generatedFormat === 'html' ? 'text/html' : 'text/plain'
-          );
+          await uploadBlobToDriveFolder(driveToken, blob, fileName, plainMime);
           savedDrive = true;
         } catch {
           // Keep local IndexedDB copy intact
@@ -451,19 +593,32 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
   };
 
   const selectedPageCount = sourcePdf
-    ? Math.max(1, Math.min(pageEnd, sourcePdf.totalPages) - Math.max(1, Math.min(pageStart, sourcePdf.totalPages)) + 1)
+    ? Math.max(
+        1,
+        Math.min(pageEnd, sourcePdf.totalPages) - Math.max(1, Math.min(pageStart, sourcePdf.totalPages)) + 1
+      )
     : 0;
+
+  const hasLessonInput = Boolean(
+    (inputTab === 'pdf' && sourcePdf) ||
+      (inputTab === 'text' && rawText.trim()) ||
+      lessonTitle.trim() ||
+      teacherPrompt.trim()
+  );
+
+  const featuredFormats = EDU_CONTENT_TYPES.filter((t) => t.featured);
+  const secondaryFormats = EDU_CONTENT_TYPES.filter((t) => !t.featured);
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Studio Mode Switcher Header Strip */}
+      {/* Header & Mode Switcher */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="min-w-0">
           <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-            استودیوی ساخت محتوای آموزشی
+            استودیوی آموزش هوشمند و تطبیقی
           </h2>
           <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-            آپلود کتاب یا جزوه PDF · انتخاب بازه صفحه · ساخت کاربرگ تعاملی HTML، تمرین و طرح درس متناسب با سن دانش‌آموز
+            ورودی درس · تحلیل مفهوم و خطاهای رایج · انتخاب روش آموزش · ویدئو، تعاملی، بازی یا معلم هوشمند · ارزیابی و آموزش مجدد
           </p>
         </div>
 
@@ -477,8 +632,8 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Wand2 className="w-3.5 h-3.5 text-teal-700" />
-            <span>تولید مستقیم هوشمند</span>
+            <Brain className="w-3.5 h-3.5 text-teal-700" />
+            <span>تحلیل و تولید هوشمند</span>
           </button>
           <button
             type="button"
@@ -495,15 +650,15 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
         </div>
       </div>
 
-      {/* Main Two-Zone Studio Grid */}
+      {/* Main Two-Zone Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5 items-start">
-        {/* Control & Configuration Deck */}
+        {/* Control Deck */}
         <aside className="lg:col-span-5 xl:col-span-4 flex flex-col gap-4">
-          {/* 1. Source PDF Picker & Page Range Slicer */}
+          {/* Step 1: Lesson Input (PDF / Text / Topic) */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-              <h3 className="text-xs font-bold text-slate-900">۱. فایل PDF کتاب یا جزوه (اختیاری)</h3>
-              {sourcePdf && (
+              <h3 className="text-xs font-bold text-slate-900">۱. ورودی درس (کتاب، PDF، متن یا موضوع)</h3>
+              {sourcePdf && inputTab === 'pdf' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -518,130 +673,28 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
               )}
             </div>
 
-            <input
-              ref={pdfInputRef}
-              type="file"
-              accept="application/pdf,.pdf"
-              className="hidden"
-              onChange={(e) => {
-                void handlePdfUpload(e.target.files?.[0]);
-                e.target.value = '';
-              }}
-            />
-
-            {!sourcePdf ? (
-              <div className="space-y-2.5">
+            <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'pdf', label: 'فایل PDF' },
+                  { id: 'text', label: 'متن درس' },
+                  { id: 'topic', label: 'موضوع' },
+                ] as { id: InputSourceTab; label: string }[]
+              ).map((tab) => (
                 <button
+                  key={tab.id}
                   type="button"
-                  disabled={isLoadingPdf}
-                  onClick={() => pdfInputRef.current?.click()}
-                  className="w-full min-h-[44px] px-4 rounded-lg border border-dashed border-slate-300 bg-slate-50 hover:bg-teal-50/60 hover:border-teal-400 text-xs font-semibold text-slate-800 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  onClick={() => setInputTab(tab.id)}
+                  className={`min-h-[36px] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    inputTab === tab.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
                 >
-                  {isLoadingPdf ? (
-                    <Loader2 className="w-4 h-4 animate-spin text-teal-700" />
-                  ) : (
-                    <Upload className="w-4 h-4 text-teal-700" />
-                  )}
-                  <span>{isLoadingPdf ? 'در حال خواندن PDF...' : 'بارگذاری فایل PDF درس'}</span>
+                  {tab.label}
                 </button>
-
-                {libraryPdfs.length > 0 && (
-                  <div className="space-y-1">
-                    <label htmlFor="studio-library-pdf" className="block text-[11px] font-medium text-slate-600">
-                      یا انتخاب از PDFهای موجود در کتابخانه:
-                    </label>
-                    <select
-                      id="studio-library-pdf"
-                      defaultValue=""
-                      onChange={(e) => {
-                        void handlePickLibraryPdf(e.target.value);
-                        e.target.value = '';
-                      }}
-                      className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800"
-                    >
-                      <option value="">انتخاب فایل PDF از کتابخانه...</option>
-                      {libraryPdfs.map((pdf) => (
-                        <option key={pdf.id} value={pdf.id}>
-                          {pdf.name} ({formatFileSize(pdf.size)})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 flex items-start gap-2.5">
-                  <FileText className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-bold text-slate-900 truncate">{sourcePdf.name}</div>
-                    <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                      {toPersianDigits(sourcePdf.totalPages)} صفحه · {formatFileSize(sourcePdf.size)} · {sourcePdf.sourceLabel}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Page Range Slicer */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-[11px] text-slate-600">
-                    <span className="font-semibold flex items-center gap-1">
-                      <Layers className="w-3.5 h-3.5 text-teal-700" />
-                      <span>بازه صفحات مورد استفاده</span>
-                    </span>
-                    <span className="tabular-nums text-teal-800 font-medium">
-                      {toPersianDigits(selectedPageCount)} صفحه انتخاب شده
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-500">از صفحه</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={sourcePdf.totalPages}
-                        value={pageStart}
-                        onChange={(e) => {
-                          const val = Math.max(1, Math.min(sourcePdf.totalPages, Number(e.target.value) || 1));
-                          setPageStart(val);
-                          if (val > pageEnd) setPageEnd(val);
-                        }}
-                        className="w-full min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-semibold tabular-nums text-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-500">تا صفحه</span>
-                      <input
-                        type="number"
-                        min={pageStart}
-                        max={sourcePdf.totalPages}
-                        value={pageEnd}
-                        onChange={(e) => {
-                          const val = Math.max(pageStart, Math.min(sourcePdf.totalPages, Number(e.target.value) || pageStart));
-                          setPageEnd(val);
-                        }}
-                        className="w-full min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs font-semibold tabular-nums text-slate-900"
-                      />
-                    </label>
-                  </div>
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    فقط صفحات انتخاب‌شده استخراج و تحلیل می‌شوند تا دقت بالاتر و سرعت پاسخ بهتر باشد.
-                  </p>
-                </div>
-              </div>
-            )}
-
-            {pdfError && (
-              <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 leading-relaxed">
-                {pdfError}
-              </div>
-            )}
-          </section>
-
-          {/* 2. Educational Settings */}
-          <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3.5">
-            <h3 className="text-xs font-bold text-slate-900 pb-2 border-b border-slate-100">
-              ۲. مشخصات درس و نوع محتوای خروجی
-            </h3>
+              ))}
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <label className="space-y-1">
@@ -658,70 +711,287 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                   ))}
                 </select>
               </label>
-
               <label className="space-y-1">
                 <span className="block text-[11px] font-semibold text-slate-700">نام درس</span>
                 <input
                   type="text"
                   value={subject}
                   onChange={(e) => setSubject(e.target.value)}
-                  placeholder="مثلاً: ریاضی، علوم، فارسی"
+                  placeholder="مثلاً: ریاضی، علوم"
                   className="w-full min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs text-slate-900"
                 />
               </label>
             </div>
 
             <label className="block space-y-1">
-              <span className="block text-[11px] font-semibold text-slate-700">فصل یا عنوان درس</span>
+              <span className="block text-[11px] font-semibold text-slate-700">عنوان درس / فصل / مفهوم</span>
               <input
                 type="text"
                 value={lessonTitle}
                 onChange={(e) => setLessonTitle(e.target.value)}
-                placeholder="مثلاً: فصل ۲ · کسرهای مساوی و مقایسه کسرها"
+                placeholder="مثلاً: فصل ۳ · مفهوم کسرهای مساوی یا ضرب دو رقمی"
                 className="w-full min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs text-slate-900"
               />
             </label>
 
+            {inputTab === 'pdf' && (
+              <>
+                <input
+                  ref={pdfInputRef}
+                  type="file"
+                  accept="application/pdf,.pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    void handlePdfUpload(e.target.files?.[0]);
+                    e.target.value = '';
+                  }}
+                />
+
+                {!sourcePdf ? (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      disabled={isLoadingPdf}
+                      onClick={() => pdfInputRef.current?.click()}
+                      className="w-full min-h-[44px] px-4 rounded-lg border border-dashed border-slate-300 bg-slate-50 hover:bg-teal-50/60 hover:border-teal-400 text-xs font-semibold text-slate-800 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      {isLoadingPdf ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-teal-700" />
+                      ) : (
+                        <Upload className="w-4 h-4 text-teal-700" />
+                      )}
+                      <span>{isLoadingPdf ? 'در حال خواندن PDF...' : 'بارگذاری PDF کتاب یا جزوه'}</span>
+                    </button>
+
+                    {libraryPdfs.length > 0 && (
+                      <div className="space-y-1">
+                        <label htmlFor="studio-library-pdf" className="block text-[11px] font-medium text-slate-600">
+                          یا انتخاب از PDFهای کتابخانه:
+                        </label>
+                        <select
+                          id="studio-library-pdf"
+                          defaultValue=""
+                          onChange={(e) => {
+                            void handlePickLibraryPdf(e.target.value);
+                            e.target.value = '';
+                          }}
+                          className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 text-xs text-slate-800"
+                        >
+                          <option value="">انتخاب فایل PDF...</option>
+                          {libraryPdfs.map((pdf) => (
+                            <option key={pdf.id} value={pdf.id}>
+                              {pdf.name} ({formatFileSize(pdf.size)})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 flex items-start gap-2.5">
+                      <FileText className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-bold text-slate-900 truncate">{sourcePdf.name}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                          {toPersianDigits(sourcePdf.totalPages)} صفحه · {formatFileSize(sourcePdf.size)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-slate-500">از صفحه</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={sourcePdf.totalPages}
+                          value={pageStart}
+                          onChange={(e) => {
+                            const val = Math.max(1, Math.min(sourcePdf.totalPages, Number(e.target.value) || 1));
+                            setPageStart(val);
+                            if (val > pageEnd) setPageEnd(val);
+                          }}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-200 px-3 text-xs font-semibold tabular-nums text-slate-900"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="block text-[11px] text-slate-500">تا صفحه</span>
+                        <input
+                          type="number"
+                          min={pageStart}
+                          max={sourcePdf.totalPages}
+                          value={pageEnd}
+                          onChange={(e) => {
+                            const val = Math.max(pageStart, Math.min(sourcePdf.totalPages, Number(e.target.value) || pageStart));
+                            setPageEnd(val);
+                          }}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-200 px-3 text-xs font-semibold tabular-nums text-slate-900"
+                        />
+                      </label>
+                    </div>
+                    <div className="text-[11px] text-slate-500 flex items-center gap-1 tabular-nums">
+                      <Layers className="w-3.5 h-3.5 text-teal-700" />
+                      <span>{toPersianDigits(selectedPageCount)} صفحه برای تحلیل انتخاب شده است</span>
+                    </div>
+                  </div>
+                )}
+
+                {pdfError && (
+                  <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800 leading-relaxed">
+                    {pdfError}
+                  </div>
+                )}
+              </>
+            )}
+
+            {inputTab === 'text' && (
+              <label className="block space-y-1">
+                <span className="block text-[11px] font-semibold text-slate-700">متن صفحه کتاب یا جزوه</span>
+                <textarea
+                  value={rawText}
+                  onChange={(e) => setRawText(e.target.value)}
+                  rows={5}
+                  placeholder="متن درس، تمرین‌ها یا توضیحات کتاب را اینجا بچسبانید تا سیستم مفهوم و روش تدریس مناسب آن را تشخیص دهد..."
+                  className="w-full rounded-lg border border-slate-200 p-3 text-xs leading-6 text-slate-900 resize-y"
+                />
+              </label>
+            )}
+
+            {inputTab === 'topic' && (
+              <p className="text-[11px] text-slate-500 leading-relaxed bg-slate-50 border border-slate-200 rounded-lg p-3">
+                کافی است نام درس و موضوع را در بالا وارد کنید (مثلاً «مفهوم محیط و مساحت مستطیل در پایه سوم»)؛ سیستم بدون نیاز به PDF هم مفهوم را تحلیل و بهترین روش تدریس را انتخاب می‌کند.
+              </p>
+            )}
+
+            {studioMode === 'ai-direct' ? (
+              <button
+                type="button"
+                disabled={isAnalyzing || !hasLessonInput}
+                onClick={() => void handleAnalyzeConcept()}
+                className="w-full min-h-[42px] rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                {isAnalyzing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-teal-400" />
+                    <span>در حال تحلیل مفهوم و خطاهای رایج...</span>
+                  </>
+                ) : (
+                  <>
+                    <Brain className="w-4 h-4 text-teal-400" />
+                    <span>{analysis ? 'تحلیل مجدد مفهوم' : '۱. تحلیل هوشمند مفهوم و پیشنهاد روش'}</span>
+                  </>
+                )}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPromptStageTab('analysis')}
+                className="w-full min-h-[42px] rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Brain className="w-4 h-4 text-teal-400" />
+                <span>مشاهده پرامپت تحلیل مفهوم</span>
+              </button>
+            )}
+
+            {analysisError && (
+              <div className="rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-900 leading-relaxed">
+                {analysisError}
+              </div>
+            )}
+          </section>
+
+          {/* Step 2: Teaching Method & Output Format */}
+          <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3.5">
+            <h3 className="text-xs font-bold text-slate-900 pb-2 border-b border-slate-100">
+              ۲. روش آموزش و قالب ارائه
+            </h3>
+
+            {/* 6 Pedagogy Methods */}
             <div className="space-y-1.5">
-              <span className="block text-[11px] font-semibold text-slate-700">نوع محتوای درخواستی</span>
-              <div className="grid grid-cols-1 gap-1.5">
-                {EDU_CONTENT_TYPES.map((type) => {
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-700">روش انتقال مفهوم</span>
+                {analysis && (
+                  <span className="text-teal-800 font-medium">
+                    پیشنهاد سیستم: {analysis.recommendedMethodLabel}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {EDU_TEACHING_METHODS.map((m) => {
+                  const isActive = resolvedMethodId === m.id;
+                  const isRecommended = analysis?.recommendedMethod === m.id;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setSelectedMethod(m.id)}
+                      className={`px-2.5 py-2 rounded-lg border text-right transition-colors cursor-pointer ${
+                        isActive
+                          ? 'bg-teal-700 text-white border-teal-700'
+                          : isRecommended
+                          ? 'bg-teal-50 text-teal-950 border-teal-300 hover:bg-teal-100'
+                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="text-[11px] font-bold truncate">{m.label}</div>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                {activeMethodMeta.description}
+              </p>
+            </div>
+
+            {/* 4 Featured Delivery Formats */}
+            <div className="space-y-1.5 pt-1 border-t border-slate-100">
+              <span className="block text-[11px] font-semibold text-slate-700">قالب اصلی خروجی</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {featuredFormats.map((type) => {
                   const active = contentType === type.id;
+                  const isRecommended = analysis?.recommendedFormat === type.id;
                   return (
                     <button
                       key={type.id}
                       type="button"
                       onClick={() => setContentType(type.id)}
-                      className={`w-full text-right px-3 py-2.5 rounded-lg border transition-colors cursor-pointer ${
+                      className={`px-2.5 py-2.5 rounded-lg border text-right transition-colors cursor-pointer flex items-center gap-2 ${
                         active
                           ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                          : isRecommended
+                          ? 'bg-teal-50 text-teal-950 border-teal-300 hover:bg-teal-100'
+                          : 'bg-white text-slate-800 border-slate-200 hover:bg-slate-50'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold">{type.label}</span>
-                        <span
-                          className={`text-[10.5px] whitespace-nowrap ${
-                            active ? 'text-teal-300' : 'text-slate-500'
-                          }`}
-                        >
-                          {type.outputFormat === 'html' ? 'تعاملی HTML' : 'متن آموزشی'}
-                        </span>
-                      </div>
-                      <p
-                        className={`text-[11px] mt-0.5 leading-relaxed ${
-                          active ? 'text-slate-300' : 'text-slate-500'
-                        }`}
-                      >
-                        {type.description}
-                      </p>
+                      <span className={active ? 'text-teal-400' : 'text-teal-700'}>
+                        {getFormatIcon(type.id, 'w-4 h-4')}
+                      </span>
+                      <span className="text-[11px] font-bold truncate">{type.shortLabel}</span>
                     </button>
                   );
                 })}
               </div>
+
+              <select
+                value={secondaryFormats.some((t) => t.id === contentType) ? contentType : ''}
+                onChange={(e) => {
+                  if (e.target.value) setContentType(e.target.value as EduContentTypeId);
+                }}
+                aria-label="سایر قالب‌های آموزشی"
+                className="w-full min-h-[38px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 text-xs text-slate-800"
+              >
+                <option value="">یا انتخاب سایر قالب‌ها (آزمون، فلش‌کارت، طرح درس...)...</option>
+                {secondaryFormats.map((type) => (
+                  <option key={type.id} value={type.id}>
+                    {type.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] text-slate-500 leading-relaxed">{activeMeta.description}</p>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="space-y-1.5 pt-1 border-t border-slate-100">
               <span className="block text-[11px] font-semibold text-slate-700">سطح دشواری</span>
               <div className="grid grid-cols-3 gap-1.5">
                 {EDU_DIFFICULTY_OPTIONS.map((opt) => (
@@ -729,7 +999,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                     key={opt.id}
                     type="button"
                     onClick={() => setDifficulty(opt.id)}
-                    className={`min-h-[38px] px-2 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                    className={`min-h-[36px] px-2 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                       difficulty === opt.id
                         ? 'bg-teal-700 text-white'
                         : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -741,29 +1011,26 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
               </div>
             </div>
 
-            {(contentType === 'interactive-html' ||
-              contentType === 'quiz-html' ||
-              contentType === 'flashcards-html' ||
-              contentType === 'worksheet-exercises') && (
-              <div className="flex items-center justify-between gap-3 pt-1">
+            {activeMeta.id !== 'lesson-plan' && activeMeta.id !== 'parent-guide' && (
+              <div className="flex items-center justify-between gap-3">
                 <label htmlFor="studio-q-count" className="text-xs font-medium text-slate-700">
-                  تعداد سوال / کارت: <strong className="tabular-nums">{toPersianDigits(questionCount)}</strong>
+                  تعداد مرحله / سوال: <strong className="tabular-nums">{toPersianDigits(questionCount)}</strong>
                 </label>
                 <input
                   id="studio-q-count"
                   type="range"
                   min={4}
-                  max={20}
+                  max={16}
                   step={1}
                   value={questionCount}
                   onChange={(e) => setQuestionCount(Number(e.target.value))}
-                  className="w-36 accent-teal-700"
+                  className="w-32 accent-teal-700"
                 />
               </div>
             )}
 
-            <label className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer min-h-[36px]">
-              <span>همراه با پاسخنامه و توضیح آموزشی</span>
+            <label className="flex items-center justify-between gap-2 text-xs text-slate-700 cursor-pointer min-h-[34px]">
+              <span>همراه با پاسخنامه و علت درست/غلط</span>
               <input
                 type="checkbox"
                 checked={includeAnswerKey}
@@ -773,22 +1040,22 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
             </label>
           </section>
 
-          {/* 3. Custom Prompt & Action */}
+          {/* Step 3: Custom Notes & Primary Generate Action */}
           <section className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
             <h3 className="text-xs font-bold text-slate-900 pb-2 border-b border-slate-100">
-              ۳. توضیحات و درخواست اختصاصی معلم
+              ۳. راهنمای اختصاصی معلم و ساخت محتوا
             </h3>
 
             <textarea
               value={teacherPrompt}
               onChange={(e) => setTeacherPrompt(e.target.value)}
-              rows={3}
-              placeholder="مثلاً: بیشتر روی تمرین‌های ضرب‌های ۲ رقمی با شکل و مسئله داستانی تمرکز کن و در آخر یک چالش امتیازی بگذار..."
-              className="w-full rounded-lg border border-slate-200 p-3 text-xs leading-6 text-slate-900 resize-y"
+              rows={2}
+              placeholder="نکته یا تاکید خاص معلم (مثلاً: با مثال خرید و سکه توضیح بده)..."
+              className="w-full rounded-lg border border-slate-200 p-2.5 text-xs leading-6 text-slate-900 resize-y"
             />
 
             <div className="flex flex-wrap gap-1.5">
-              {QUICK_TEACHER_SUGGESTIONS.map((suggestion) => (
+              {QUICK_TEACHER_SUGGESTIONS.slice(0, 3).map((suggestion) => (
                 <button
                   key={suggestion}
                   type="button"
@@ -804,42 +1071,53 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
               ))}
             </div>
 
+            {activeRemediation && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-[11px] text-amber-950 flex items-start justify-between gap-2">
+                <div className="leading-relaxed">
+                  <strong>حالت آموزش مجدد فعال است:</strong> «{activeRemediation.misconception}»
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveRemediation(null)}
+                  className="text-amber-800 hover:text-amber-950 font-semibold cursor-pointer shrink-0"
+                >
+                  لغو
+                </button>
+              </div>
+            )}
+
             {studioMode === 'ai-direct' ? (
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => void handleGenerateDirect(false)}
+                onClick={() => void handleGenerateContent()}
                 className="w-full min-h-[44px] rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 {isGenerating ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>در حال تحلیل و ساخت محتوای آموزشی...</span>
+                    <span>در حال ساخت {activeMeta.shortLabel}...</span>
                   </>
                 ) : (
                   <>
                     <Wand2 className="w-4 h-4" />
-                    <span>تولید {activeMeta.shortLabel}</span>
+                    <span>
+                      تولید {activeMeta.shortLabel} ({activeMethodMeta.label})
+                    </span>
                   </>
                 )}
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => void handleCopyPrompt()}
-                className="w-full min-h-[44px] rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                onClick={() => {
+                  setPromptStageTab('generation');
+                  void handleCopyText(generationPromptText);
+                }}
+                className="w-full min-h-[44px] rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
               >
-                {copiedPrompt ? (
-                  <>
-                    <Check className="w-4 h-4 text-teal-400" />
-                    <span>پرامپت آماده کپی شد</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-4 h-4" />
-                    <span>کپی پرامپت استاندارد</span>
-                  </>
-                )}
+                <Copy className="w-4 h-4" />
+                <span>کپی پرامپت ساخت {activeMeta.shortLabel}</span>
               </button>
             )}
 
@@ -849,10 +1127,13 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                 {studioMode === 'ai-direct' && (
                   <button
                     type="button"
-                    onClick={() => setStudioMode('prompt-builder')}
+                    onClick={() => {
+                      setStudioMode('prompt-builder');
+                      setPromptStageTab('generation');
+                    }}
                     className="text-xs font-bold text-teal-800 underline hover:text-teal-950 cursor-pointer"
                   >
-                    استفاده از حالت پرامپت‌ساز آماده
+                    استفاده از پرامپت‌ساز آماده
                   </button>
                 )}
               </div>
@@ -860,32 +1141,175 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
           </section>
         </aside>
 
-        {/* Live Stage Preview / Prompt Workspace */}
+        {/* Right Stage: Pedagogical Blueprint + Prompt Importer + Live Execution Stage */}
         <div className="lg:col-span-7 xl:col-span-8 flex flex-col gap-4">
+          {/* Concept Analysis Blueprint Card (shown after analysis) */}
+          {analysis && (
+            <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-teal-800">
+                    نقشه تحلیل هوشمند مفهوم · دشواری: {getDifficultyMeta(analysis.difficultyLevel).label}
+                  </div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 mt-1">
+                    {analysis.coreConcept}
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                    {analysis.difficultyReason}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleGenerateContent({
+                      overrideMethod: analysis.recommendedMethod,
+                      overrideFormat: analysis.recommendedFormat,
+                      remediation: null,
+                    })
+                  }
+                  disabled={isGenerating}
+                  className="min-h-[38px] px-3.5 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  <span>
+                    ساخت پیشنهاد سیستم ({getContentTypeMeta(analysis.recommendedFormat).shortLabel})
+                  </span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                <div className="space-y-1.5">
+                  <div className="font-bold text-slate-900">اهداف آموزشی</div>
+                  <ul className="space-y-1 text-slate-700 leading-6 list-disc pr-4">
+                    {analysis.learningObjectives.map((obj, idx) => (
+                      <li key={idx}>{obj}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="font-bold text-slate-900">پیش‌نیازها</div>
+                  <ul className="space-y-1 text-slate-700 leading-6 list-disc pr-4">
+                    {analysis.prerequisites.map((pre, idx) => (
+                      <li key={idx}>{pre}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 border-t border-slate-100 text-xs">
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1">
+                  <div className="font-bold text-slate-900">
+                    روش پیشنهادی: {analysis.recommendedMethodLabel}
+                  </div>
+                  <p className="text-slate-600 leading-relaxed">{analysis.recommendedMethodReason}</p>
+                </div>
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1">
+                  <div className="font-bold text-slate-900">
+                    قالب پیشنهادی: {getContentTypeMeta(analysis.recommendedFormat).shortLabel}
+                  </div>
+                  <p className="text-slate-600 leading-relaxed">{analysis.recommendedFormatReason}</p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100 space-y-1 text-xs">
+                <div className="font-bold text-slate-900">
+                  معیار ارزیابی یادگیری (فهم واقعی در برابر حفظ کردن)
+                </div>
+                <p className="text-slate-700 leading-relaxed">{analysis.conceptualCheckFocus}</p>
+              </div>
+
+              {/* Common Misconceptions + One-Click Targeted Remediation */}
+              <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                <div className="text-xs font-bold text-slate-900">
+                  خطاهای رایج و تولید آموزش مجدد متناسب با هر مشکل
+                </div>
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+                  {analysis.remediationStrategies.map((item, idx) => (
+                    <div
+                      key={idx}
+                      className="p-3 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 space-y-0.5 text-xs">
+                        <div className="font-bold text-slate-900">{item.misconception}</div>
+                        <div className="text-slate-600 leading-relaxed">
+                          آموزش مجدد: {item.reteachApproach}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() =>
+                          void handleGenerateContent({
+                            overrideFormat: 'smart-tutor-html',
+                            remediation: item,
+                          })
+                        }
+                        className="min-h-[36px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 text-teal-400" />
+                        <span>ساخت آموزش مجدد</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* Prompt Builder Mode Workspace */}
           {studioMode === 'prompt-builder' && (
             <section className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900">پرامپت آماده برای هر هوش مصنوعی</h3>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    بدون مصرف سهمیه سرور · مناسب استفاده در ChatGPT، Gemini، Claude و ابزارهای مشابه
-                  </p>
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setPromptStageTab('analysis')}
+                    className={`px-3 min-h-[36px] rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                      promptStageTab === 'analysis'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    ۱. پرامپت تحلیل مفهوم
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPromptStageTab('generation')}
+                    className={`px-3 min-h-[36px] rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                      promptStageTab === 'generation'
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    ۲. پرامپت ساخت {activeMeta.shortLabel}
+                  </button>
                 </div>
+
                 <button
                   type="button"
-                  onClick={() => void handleCopyPrompt()}
+                  onClick={() =>
+                    void handleCopyText(
+                      promptStageTab === 'analysis' ? analysisPromptText : generationPromptText
+                    )
+                  }
                   className="min-h-[38px] px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  {copiedPrompt ? <Check className="w-3.5 h-3.5 text-teal-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedPrompt ? (
+                    <Check className="w-3.5 h-3.5 text-teal-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
                   <span>{copiedPrompt ? 'کپی شد' : 'کپی پرامپت'}</span>
                 </button>
               </div>
 
               <pre
                 dir="rtl"
-                className="bg-slate-50 border border-slate-200 rounded-lg p-4 text-xs text-slate-800 leading-7 whitespace-pre-wrap break-words font-sans max-h-[280px] overflow-y-auto"
+                className="bg-slate-50 border border-slate-200 rounded-lg p-4 text-xs text-slate-800 leading-7 whitespace-pre-wrap break-words font-sans max-h-[260px] overflow-y-auto"
               >
-                {assembledPrompt}
+                {promptStageTab === 'analysis' ? analysisPromptText : generationPromptText}
               </pre>
 
               <div className="space-y-2 pt-2 border-t border-slate-100">
@@ -896,12 +1320,12 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                   id="studio-paste-reply"
                   value={pastedReply}
                   onChange={(e) => setPastedReply(e.target.value)}
-                  rows={5}
+                  rows={4}
                   dir="auto"
-                  placeholder="کد HTML یا متن تولیدشده توسط هوش مصنوعی را اینجا بچسبانید تا همین‌جا اجرا، ویرایش و به کتابخانه فایل‌ها اضافه شود..."
+                  placeholder="کد HTML یا متن تولیدشده را اینجا بچسبانید تا اجرا و به کتابخانه اضافه شود..."
                   className="w-full rounded-lg border border-slate-200 bg-white p-3 text-xs leading-6 text-slate-800 font-mono"
                 />
-                <div className="flex flex-wrap items-center justify-end gap-2">
+                <div className="flex justify-end">
                   <button
                     type="button"
                     disabled={!pastedReply.trim()}
@@ -921,7 +1345,9 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
             <div className="bg-slate-900 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-xs sm:text-sm font-bold truncate">
-                  {generatedContent ? `پیش‌نمایش: ${getFinalFileName()}` : 'صحنه پیش‌نمایش و اجرای محتوا'}
+                  {generatedContent
+                    ? `پیش‌نمایش: ${getFinalFileName()}`
+                    : 'صحنه اجرای محتوای آموزشی تطبیقی'}
                 </span>
                 {generatedContent && (
                   <span className="text-[11px] text-teal-300 whitespace-nowrap shrink-0">
@@ -973,28 +1399,57 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
             </div>
 
             <div className="flex-1 min-h-[460px] flex flex-col bg-slate-50">
-              {isGenerating ? (
+              {isAnalyzing ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3">
                   <Loader2 className="w-8 h-8 animate-spin text-teal-700" />
                   <div className="text-sm font-bold text-slate-900">
-                    در حال خواندن درس و ساخت {activeMeta.label}...
+                    در حال تشخیص مفهوم، پیش‌نیازها و بهترین روش تدریس...
                   </div>
                   <p className="text-xs text-slate-500 max-w-md leading-relaxed">
-                    برای کاربرگ‌های تعاملی HTML با شکل‌های SVG و تصحیح خودکار ممکن است ۱۵ تا ۳۰ ثانیه زمان ببرد.
+                    سیستم متن و شکل‌های درس را بررسی می‌کند تا خطاهای رایج و مسیر آموزش مجدد را آماده کند.
+                  </p>
+                </div>
+              ) : isGenerating ? (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3">
+                  <Loader2 className="w-8 h-8 animate-spin text-teal-700" />
+                  <div className="text-sm font-bold text-slate-900">
+                    در حال ساخت {activeMeta.shortLabel} با روش «{activeMethodMeta.label}»...
+                  </div>
+                  <p className="text-xs text-slate-500 max-w-md leading-relaxed">
+                    محتوای تولیدی شامل تدریس تعاملی، ارزیابی درک واقعی و آموزش مجدد هنگام خطاست.
                   </p>
                 </div>
               ) : !generatedContent ? (
-                <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center gap-3">
+                <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-10 text-center gap-4">
                   <div className="w-14 h-14 rounded-2xl bg-teal-50 border border-teal-200 text-teal-700 flex items-center justify-center">
-                    <Wand2 className="w-7 h-7" />
+                    <Brain className="w-7 h-7" />
                   </div>
-                  <h3 className="text-base font-extrabold text-slate-900">
-                    آماده ساخت محتوای کمک‌آموزشی
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-600 max-w-md leading-relaxed">
-                    مثلاً فایل PDF کتاب ریاضی پایه سوم را انتخاب کنید، شماره صفحات مورد نظر را بزنید و نوع خروجی مثل{' '}
-                    <strong>کاربرگ تعاملی HTML</strong> را بسازید. فایل تولیدشده مستقیم همین‌جا اجرا و به کتابخانه فایل‌ها اضافه می‌شود.
-                  </p>
+                  <div className="space-y-2 max-w-xl">
+                    <h3 className="text-base font-extrabold text-slate-900">
+                      مسیر طراحی آموزش تطبیقی
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                      PDF، متن یا موضوع درس را وارد کنید و دکمه <strong>«تحلیل هوشمند مفهوم»</strong> را بزنید. سیستم اول هدف، پیش‌نیازها و خطاهای رایج را تشخیص می‌دهد، سپس بهترین روش (تجربه واقعی، تصویر، انیمیشن، داستان، بازی یا تخته هوشمند) و قالب ارائه را پیشنهاد می‌دهد.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 w-full max-w-2xl pt-2 text-xs text-slate-700">
+                    {[
+                      'تحلیل هوشمند مفهوم',
+                      'انتخاب روش تدریس',
+                      'ساخت ویدئو، بازی یا معلم هوشمند',
+                      'ارزیابی و آموزش مجدد',
+                    ].map((stepLabel, idx) => (
+                      <div
+                        key={stepLabel}
+                        className="rounded-lg bg-white border border-slate-200 p-3 text-center"
+                      >
+                        <div className="text-[11px] font-bold text-teal-700 tabular-nums">
+                          {toPersianDigits(idx + 1)}
+                        </div>
+                        <div className="font-semibold mt-1">{stepLabel}</div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               ) : previewTab === 'edit' ? (
                 <textarea
@@ -1017,7 +1472,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                   title={getFinalFileName()}
                   srcDoc={generatedContent}
                   sandbox="allow-scripts"
-                  className="w-full flex-1 min-h-[500px] border-0 bg-white"
+                  className="w-full flex-1 min-h-[520px] border-0 bg-white"
                 />
               ) : (
                 <div className="flex-1 overflow-y-auto p-4 sm:p-6">
@@ -1031,7 +1486,7 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
               )}
             </div>
 
-            {/* Revision & Save Toolbar (visible once output exists) */}
+            {/* Revision & Save Toolbar */}
             {generatedContent && (
               <div className="border-t border-slate-200 bg-white p-4 space-y-3 shrink-0">
                 {studioMode === 'ai-direct' && (
@@ -1042,16 +1497,16 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
                       onChange={(e) => setRevisionText(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && revisionText.trim() && !isGenerating) {
-                          void handleGenerateDirect(true);
+                          void handleGenerateContent({ withRevision: true });
                         }
                       }}
-                      placeholder="اصلاح سریع: مثلاً سوال‌ها ساده‌تر شوند، فونت بزرگ‌تر شود یا ۲ مثال تصویری اضافه شود..."
+                      placeholder="اصلاح یا آموزش مجدد: مثلاً با داستان ساده‌تر دوباره توضیح بده یا یک سوال تشخیصی مفهومی اضافه کن..."
                       className="flex-1 min-h-[40px] rounded-lg border border-slate-200 px-3 text-xs text-slate-900"
                     />
                     <button
                       type="button"
                       disabled={isGenerating || !revisionText.trim()}
-                      onClick={() => void handleGenerateDirect(true)}
+                      onClick={() => void handleGenerateContent({ withRevision: true })}
                       className="min-h-[40px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Send className="w-3.5 h-3.5" />
@@ -1062,7 +1517,10 @@ export const ContentStudioView: React.FC<ContentStudioViewProps> = ({ onOpenLibr
 
                 <div className="flex flex-col md:flex-row md:items-center gap-2.5 pt-2 border-t border-slate-100">
                   <div className="flex-1 min-w-0 flex items-center gap-2">
-                    <label htmlFor="studio-filename" className="text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0">
+                    <label
+                      htmlFor="studio-filename"
+                      className="text-xs font-semibold text-slate-600 whitespace-nowrap shrink-0"
+                    >
                       نام فایل:
                     </label>
                     <input

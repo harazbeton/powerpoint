@@ -8,6 +8,7 @@ import blobUploadHandler from './api/blob/upload.js';
 import blobLibraryHandler from './api/blob/library.js';
 import blobDeleteHandler from './api/blob/delete.js';
 import studioGenerateHandler from './api/studio/generate.js';
+import studioAnalyzeHandler from './api/studio/analyze.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +30,10 @@ function createTtsClient(apiKey: string) {
 
 async function startServer() {
   const app = express();
-  // Use a larger body parser only for the PDF studio endpoint before the default 1mb parser
+  // Use a larger body parser only for the PDF studio endpoints before the default 1mb parser
+  app.post('/api/studio/analyze', express.json({ limit: '6mb' }), (req, res) => {
+    void studioAnalyzeHandler(req, res);
+  });
   app.post('/api/studio/generate', express.json({ limit: '6mb' }), (req, res) => {
     void studioGenerateHandler(req, res);
   });
@@ -124,7 +128,8 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const localDist = path.resolve(__dirname, 'dist');
+    const distDir = fs.existsSync(localDist) ? localDist : path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       const indexPath = path.join(distDir, 'index.html');

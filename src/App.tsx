@@ -556,20 +556,28 @@ export default function App() {
             {slides.map((s, idx) => {
               const isActive = idx === currentIndex;
               return (
-                <button
+                <div
                   key={s.id}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => {
                     setCurrentIndex(idx);
                     setViewMode('studio');
                   }}
-                  className={`text-right rounded-xl border bg-white overflow-hidden transition-all cursor-pointer flex flex-col ${
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setCurrentIndex(idx);
+                      setViewMode('studio');
+                    }
+                  }}
+                  className={`text-right rounded-xl border bg-white overflow-hidden transition-all cursor-pointer flex flex-col focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
                     isActive
                       ? 'border-teal-600 ring-2 ring-teal-600/20'
                       : 'border-slate-200 hover:border-slate-300'
                   }`}
                 >
-                  <div className="w-full border-b border-slate-100 bg-slate-50">
+                  <div className="w-full border-b border-slate-100 bg-slate-50 pointer-events-none">
                     <ScaledSlidePreview
                       slide={s}
                       totalSlides={slides.length}
@@ -587,7 +595,7 @@ export default function App() {
                       {s.durationSec} ثانیه
                     </span>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
